@@ -24,8 +24,15 @@ state and whether alerts are enabled. A failure answers `503 { status: 'unavaila
 is not ready' }` and logs the cause (never returned: the route needs no credentials).
 
 ## Graceful shutdown
-`SIGTERM`: no new checks, HTTP drains, running checks finish (each bounded by its timeout), audit
-flush, database closes. Force exit 30 s; PM2 `kill_timeout` 35 s.
+`SIGTERM`: no new checks, HTTP drains, running checks finish (each bounded by its timeout, at most
+60 s) and the subscriber fan-out stops after the mail in progress (`NOTIFY_TIMEOUT_MS`),
+`publisher.close(publisherCloseMs)` drains the webhook-out events for at most one delivery timeout,
+`audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is spent) → `audit.close()` (one last request per pending batch, no backoff; what still fails is lost and logged once), database closes. The force-exit budget is derived, not fixed: `Config.forceExitMs` = 60 000 (the
+longest monitor timeout the schema allows) + `NOTIFY_TIMEOUT_MS` (10 000, also the bound when alerts are
+off) + `WEBHOOK_OUT_TIMEOUT_MS` (5 000, also the bound when events are off) + `AUDIT_DRAIN_MS` (5 000) +
+5 000 margin = 85 000 ms by default; PM2 `kill_timeout` is 90 s and must stay above it
+(`test/shutdown.test.js` checks the default and that the schema maximum and the budget agree). An
+unhandled rejection runs the same steps and exits 1.
 
 ## Resource limits
 `MAX_MONITORS` 500, `MAX_CONCURRENT` 8 checks, interval 10 s to 24 h, timeout 0.5-60 s (not more

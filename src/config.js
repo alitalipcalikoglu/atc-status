@@ -22,6 +22,7 @@ export class Config {
     this.trustProxy = v.trustProxy;
     this.tls = v.tls;
     this.audit = v.audit;
+    this.auditDrainMs = v.auditDrainMs;
     this.webhookOut = v.webhookOut;
     this.bodyLimit = v.bodyLimit;
     this.dbPath = v.dbPath;
@@ -39,6 +40,26 @@ export class Config {
     this.dnsServers = Object.freeze([...v.dnsServers]);
     Object.freeze(this);
   }
+
+  /** The longest `timeoutMs` a monitor may set (`Schemas.putMonitor`); a running check is waited for up to this. */
+  static CHECK_TIMEOUT_MAX_MS = 60_000;
+  /** Default notify timeout, used in the budget when alerts are off so the budget does not shrink when they are turned on. */
+  static DEFAULT_NOTIFY_TIMEOUT_MS = 10_000;
+  /** Room for the close calls (server, database) after the drains. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
+  /** How long the event publisher may keep delivering at shutdown when no webhook-out target sets its own timeout. */
+  static PUBLISHER_CLOSE_MS = 5_000;
+
+  /** Bound on the event publisher's drain at shutdown: one delivery timeout. */
+  get publisherCloseMs() { return this.webhookOut?.timeoutMs ?? Config.PUBLISHER_CLOSE_MS; }
+
+  /**
+   * Force-exit budget of a graceful shutdown: the longest running check, the alert mail it may be
+   * sending (`NOTIFY_TIMEOUT_MS`; the subscriber fan-out stops after the current one once `stopping`
+   * fires), the event publisher's drain, the audit drain budget and a margin for the close calls.
+   * PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
+   */
+  get forceExitMs() { return Config.CHECK_TIMEOUT_MAX_MS + (this.notify?.timeoutMs ?? Config.DEFAULT_NOTIFY_TIMEOUT_MS) + this.publisherCloseMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   /**
    * Where the public status page is reachable; links in subscriber mails point here. https only; http needs
@@ -62,6 +83,7 @@ export class Config {
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       webhookOut: EventPublisher.parseEnv(r, ConfigError),
       bodyLimit: r.integer('BODY_LIMIT', 16_384, { min: 1_024 }),
       dbPath: r.optional('DB_PATH') || './data/status.db',
