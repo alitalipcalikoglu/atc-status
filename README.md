@@ -18,10 +18,12 @@ Tests and type check: `npm test`, `npm run typecheck`.
 
 ## Model
 
-- **Monitor**: id, name, `kind`, target, `intervalSec`, `timeoutMs`, `failThreshold`, `public`, `paused`; `origin` `api` or `env` (from `MONITOR_SEEDS`). Kinds: `http` (`GET`/`HEAD`, `expectStatus`, optional `expectText`), `tcp` (port accepts a connection), `tls` (valid certificate, not expiring within `warnDays`), `heartbeat` (a job pings `/v1/ping/:id/:token` within `intervalSec` plus `graceSec`).
+- **Monitor**: id, name, `kind`, target, `intervalSec`, `timeoutMs`, `failThreshold`, `public`, `paused`, `alerts` (its own routing); `origin` `api` or `env` (from `MONITOR_SEEDS`). Kinds: `http` (`GET`/`HEAD`, `expectStatus`, optional `expectText`), `tcp` (port accepts a connection; the port defaults to 80 for `http://`, 443 for `https://`), `tls` (valid, unexpired certificate; one expiring within `warnDays`, `TLS_WARN_DAYS` by default, is a warning), `heartbeat` (a job pings `/v1/ping/:id/:token` within `intervalSec` plus `graceSec`).
 - **Check**: one probe by kind; passes within the timeout. Redirects are not followed.
-- **State**: `up`, `degraded` (failing, below the threshold), `down` (open incident), `unknown`, `paused`.
-- **Incident**: opened by `failThreshold` failed checks in a row, one per monitor at most, closed by the first passing check; alerts on open and close.
+- **State**: `up`, `degraded` (failing below the threshold, or a TLS certificate expiring soon), `down` (open incident), `unknown`, `paused`, `maintenance`.
+- **Incident**: opened by `failThreshold` failed checks in a row, one per monitor at most, closed by the first passing check; alerts on open and close by the monitor's routing; an optional post-mortem shown once resolved.
+- **Uptime**: 24 h and 7 d from the checks, 30 d from incident durations; both leave out the time the monitor spent in its maintenance windows.
+- **Maintenance window**: one-off or recurring (`every` day, week or month, optional `count`/`until`); while active, failures open no incident.
 
 ## API
 
@@ -31,33 +33,59 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/status`, `/status/summary.json` | none | Public status page and its data |
 | GET | `/metrics` | read | Prometheus text |
 | GET | `/v1/monitors` | read | Monitors with state, last check, 24 h uptime |
-| PUT / GET / DELETE | `/v1/monitors/:id` | write / read / admin | Create or change; detail with 24 h, 7 d, 30 d uptime and the open incident; delete. A window longer than `CHECK_RETENTION_DAYS` (30 d by default) is measured from incident durations (`basis: "incidents"`), the others from the checks |
+| PUT / GET / DELETE | `/v1/monitors/:id` | write / read / admin | Create or change (with `alerts` routing); detail with 24 h, 7 d, 30 d uptime and the open incident; delete. 30 d is measured from incident durations (`basis: "incidents"`), 24 h and 7 d from the checks; maintenance time is left out of all three |
 | POST | `/v1/monitors/:id/check` | write | Check now |
 | GET | `/v1/monitors/:id/checks` | read | Check history, cursor paging |
 | GET | `/v1/incidents`, `/v1/incidents/:id` | read | Incidents by monitor and state |
+| PATCH | `/v1/incidents/:id` | write | Set or clear the post-mortem (`postmortem`, plain text, at most 20 000 characters) |
 | GET / POST | `/v1/ping/:id/:token` | token | Heartbeat of a monitored job |
 | POST | `/v1/hooks/webhook-out` | signature | atc-webhook-out delivery; `ops.*` events become alerts |
 | GET | `/v1/alerts` | read | Operational alerts by state |
 | POST | `/v1/alerts/:id/ack` | write | Acknowledge an alert |
 | POST | `/v1/incidents/:id/updates` | write | Written update (`investigating`, `identified`, `monitoring`, `resolved`); `resolved` closes an open incident |
-| GET / POST | `/v1/maintenance` | read / write | Maintenance windows as `{ current, past }` (a documented exception to `{ items, nextCursor }`: two short bounded lists, not a page); plan one |
-| DELETE | `/v1/maintenance/:id` | admin | End or cancel a window |
+| GET / POST | `/v1/maintenance` | read / write | Windows as `{ items, nextCursor }` with `?state=current\|upcoming\|past`, `limit`, `cursor`; plan one (optional `recurrence`) |
+| PATCH | `/v1/maintenance/:id` | write | Change a window that has not ended (`title`, `message`, `monitors`, `startsAt`, `endsAt`, `recurrence`); `endsAt` in the past ends an active window now |
+| DELETE | `/v1/maintenance/:id` | admin | Cancel a window (and its series) |
 | GET | `/v1/subscribers` | admin | Status page subscribers (`limit`, `cursor`) and totals |
 | DELETE | `/v1/subscribers/:id` | admin | Remove a subscriber |
 | POST | `/status/subscribe` | none | Subscription form of the public page (double opt-in) |
 | GET / POST | `/status/subscribe/:token`, `/status/unsubscribe/:token` | link | Confirm; leave the list (GET shows a button, POST acts) |
+| GET / POST | `/status/preferences/:token` | link | Subscriber preferences form: services to follow, a mail per incident or a daily/weekly digest |
+| PATCH | `/v1/subscribers/:token/preferences` | link | The same as JSON (`monitors`, `digest`) |
+| GET | `/feed.xml`, `/status/feed.xml` | none | RSS 2.0 of incidents and maintenance on public monitors (cached 60 s); the second path is under the gateway's `/status` route |
 | GET | `/v1/stats` | read | Monitors by state, open and recent incidents |
 
-Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `TARGET_NOT_ALLOWED` (400); `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`, `ALERT_NOT_FOUND`, `MAINTENANCE_NOT_FOUND`, `SUBSCRIBER_NOT_FOUND`, `NOT_FOUND` (404); `INVALID_STATE`, `LIMIT_EXCEEDED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED` (429); `HOOK_DISABLED`, `SUBSCRIPTIONS_DISABLED` (503). Full contract: [openapi.yaml](openapi.yaml).
+Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `TARGET_NOT_ALLOWED` (400); `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`, `ALERT_NOT_FOUND`, `MAINTENANCE_NOT_FOUND`, `SUBSCRIBER_NOT_FOUND`, `NOT_FOUND` (404); `INVALID_STATE`, `LIMIT_EXCEEDED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED` (429); `HOOK_DISABLED`, `SUBSCRIPTIONS_DISABLED` (503). Full contract: [openapi.yaml](openapi.yaml).
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Monitors are a complete list (`nextCursor: null`); `GET /v1/maintenance` answers `{ current, past }` (documented exception); incidents, alerts and subscribers page newest first. Incidents, alerts, maintenance windows and subscribers have `<prefix>_<time><random>` ids (the platform's one id format); monitor ids are natural keys.
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor` (a cursor that is not one is `400 INVALID_CURSOR` on maintenance). Monitors are a complete list (`nextCursor: null`); maintenance pages by state; incidents, alerts and subscribers page newest first. Incidents, alerts, maintenance windows and subscribers have `<prefix>_<time><random>` ids (the platform's one id format); monitor ids are natural keys.
 - Incident updates, maintenance creation and alert acks honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`. Monitor PUT is never cached because it can return a ping token.
+
+## Maintenance, uptime and post-mortems
+
+- `PATCH /v1/maintenance/:id` changes a window that has not ended; ended windows are history (`409 INVALID_STATE`). Setting `endsAt` at or before now on an active window ends it now and keeps it, unlike `DELETE`, which removes it (its time counts toward uptime again).
+- `recurrence: { every: 'day'|'week'|'month', count?, until? }`: when a window ends (checked every minute) its next occurrence is created with the same length, title, note and monitors. `count` is the total number of occurrences; no occurrence starts after `until`. Occurrences missed while the service was down are skipped. Monthly windows keep their day, on the month's last day when it is shorter. A window may not last longer than its period. Deleting a recurring window ends the series; `recurrence: null` makes the window the last one.
+- Uptime leaves out the time a monitor spent inside its maintenance windows (windows listing other monitors do not count). 30 d is measured from incident durations, so it no longer depends on `CHECK_RETENTION_DAYS`.
+- `PATCH /v1/incidents/:id { postmortem }`: plain text, up to 20 000 characters, control characters dropped, line breaks kept, escaped everywhere (markdown shows as typed). The public page, its JSON and the feed show it once the incident is resolved.
+- `GET /feed.xml` (also `/status/feed.xml`, reachable through the gateway's `/status` route): RSS 2.0 of the 20 latest incidents of public monitors and maintenance windows touching them (names only, no URLs or error texts), hand-written XML with every value escaped, rendered at most once a minute (`cache-control: public, max-age=60`). Item links point at `STATUS_PUBLIC_URL/status`.
+
+## TLS warnings and alert routing
+
+- A `tls` monitor whose certificate expires within its `warnDays` (`TLS_WARN_DAYS`, 14, when it sets none) passes with a warning: the monitor is `degraded`, the public page shows "Certificate expires soon", and one `tls_expiring` alert is raised per certificate (by SHA-256 fingerprint; a renewed certificate starts over). An expired or invalid certificate fails the check as before.
+- `alerts: { emails, webhookUrl, severity }` on a monitor routes its incident and certificate alerts: `emails` replace `ALERT_EMAILS` (empty = `ALERT_EMAILS`), `webhookUrl` gets a signed POST per alert, `severity: 'down_only'` keeps only the "down" alert. `alerts: null` goes back to the global recipients. The e-mail and the webhook go out at the same time; failures are recorded in the incident's `notifyError`.
+- Webhooks need `ALERT_WEBHOOK_SECRET` and `ALERT_WEBHOOK_ALLOWED_HOSTS`; the receiver must be https (http only with `ALLOW_INSECURE_URLS=true`) on a listed host and a public address (`ALERT_WEBHOOK_ALLOW_PRIVATE=true` for an internal one). The body is JSON (`type`: `incident.opened`, `incident.closed`, `monitor.tls_expiring`; `monitor`; `incident` or `certificate`; `at`), signed as `X-Webhook-Signature: t=<unix>,v2=<hex>` over `"<t>.POST\n<path?query>\n<body>"` like atc-webhook-out deliveries, with an `Idempotency-Key`. No retries.
+- Platform alerts (`ops.*`): while an alert is unacknowledged, repeats only raise its counter (no second e-mail, however long it stays open). After the acknowledgement the next repeat is a new alert, e-mailed unless the previous one of that type and key was raised less than `ALERT_DEDUPE_MIN` ago.
+
+## Subscribers
+
+- Double opt-in as before. Every subscriber mail links to `/status/preferences/<token>` and `/status/unsubscribe/<token>`. A subscriber picks the public services to follow (none ticked = all) and `digest`: `none` (a mail per incident), `daily` or `weekly` (one summary per period instead, at `DIGEST_HOUR_UTC`, weekly on Mondays; nothing to report = no mail).
+- Link tokens are `<subscriber id>.<HMAC>` with `SUBSCRIBER_LINK_SECRET` (or a random key kept in the database when it is not set); no token is stored. Changing the secret invalidates the links already mailed.
+- Subscriber mails go through a queue in the database, apart from the checks: an incident queues one row per subscriber who wants it, up to four are sent at once, failures are retried with backoff (1, 5, 15, 60 min; five attempts), a 4xx other than 429 is dropped. The queue survives a restart.
 
 ## Examples
 
-Monitors, seeded monitors, incidents, alerts, the status page and the gateway route, the SSRF guard: [examples/README.md](examples/README.md).
+Monitors, seeded monitors, incidents, alerts, the status page and the gateway route, the SSRF guard, maintenance and recurring windows, post-mortems and the feed, alert routing and TLS warnings, subscriber preferences and digests: [examples/README.md](examples/README.md).
 
 ## Configuration
 
@@ -75,14 +103,24 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `DNS_SERVERS` | empty | Resolvers for `dns` monitors, e.g. `1.1.1.1,8.8.8.8`; the system's when empty |
 | `NOTIFY_URL`, `NOTIFY_API_KEY`, `ALERT_EMAILS`, `ALERT_APP_NAME`, `NOTIFY_TIMEOUT_MS` | empty, empty, empty, `atc-web`, `10000` | Alerts (URL and key both or neither; recipients required with them) |
 | `HEARTBEAT_URL`, `HEARTBEAT_INTERVAL_SEC` | empty, `60` | Dead man's switch: this service GETs the URL on an interval (a healthchecks-style monitor on another host alerts when the pings stop) |
-| `ALERT_HOOK_SECRET`, `ALERT_DEDUPE_MIN` | empty, `15` | Signing secret (>= 32 chars) of the webhook-out subscription that delivers `ops.*` events; empty disables the hook. Repeats of one alert inside the window are counted, not mailed again; the hook answers at most 300 requests a minute per address |
+| `ALERT_HOOK_SECRET`, `ALERT_DEDUPE_MIN` | empty, `15` | Signing secret (>= 32 chars) of the webhook-out subscription that delivers `ops.*` events; empty disables the hook. Repeats of an unacknowledged alert are counted, never mailed again; after an acknowledgement a new alert is mailed unless the previous one was raised less than `ALERT_DEDUPE_MIN` minutes ago. The hook answers at most 300 requests a minute per address |
+| `TLS_WARN_DAYS` | `14` | A `tls` monitor without its own `warnDays` is `degraded` (and raises `tls_expiring` once per certificate) when the certificate expires within this many days (1-365) |
+| `ALERT_WEBHOOK_SECRET`, `ALERT_WEBHOOK_ALLOWED_HOSTS` | empty, empty | Per-monitor alert webhooks: signing secret (>= 32 chars) and the receiver hosts a monitor may name (exact host or parent domain; required with the secret). Empty secret = monitors cannot set `webhookUrl` |
+| `ALERT_WEBHOOK_ALLOW_PRIVATE`, `ALERT_WEBHOOK_TIMEOUT_MS` | `false`, `5000` | Receivers on private or loopback addresses; timeout per delivery (500-30 000) |
+| `DIGEST_HOUR_UTC` | `8` | Hour (0-23, UTC) the daily digests go out, and the weekly ones on Mondays |
+| `SUBSCRIBER_LINK_SECRET` | empty | HMAC key (>= 32 chars) of the links in subscriber mails. Empty: a random key kept in the database (a copy of the database can then mint links; set this to keep the key out of it). Changing it invalidates mailed links |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/status.db`, –, `16384`, `600` | |
 | `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
-| `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted). The force-exit budget is 60 000 (longest monitor timeout) + `NOTIFY_TIMEOUT_MS` + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (85 000 ms by default); PM2 `kill_timeout` (90 000) must exceed it, see [docs/READINESS.md](docs/READINESS.md) |
+| `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted). The force-exit budget is 60 000 (longest monitor timeout) + max(`NOTIFY_TIMEOUT_MS`, `ALERT_WEBHOOK_TIMEOUT_MS`) + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (85 000 ms by default); PM2 `kill_timeout` (90 000) must exceed it, see [docs/READINESS.md](docs/READINESS.md) |
 
 ## Breaking changes
+
+- 1.41: `GET /v1/maintenance` answers `{ items, nextCursor }` with `?state=current|upcoming|past` (default: every window, newest start first); the `{ current, past }` shape is removed. A client that read `current`/`past` must ask for `state=current` and `state=upcoming` (the old `current` held both) and `state=past`.
+- 1.41: a `tls` monitor whose certificate expires within `warnDays` no longer fails its check or opens an incident: it is `degraded` and raises one `tls_expiring` alert per certificate. Expired and invalid certificates still fail. A new tls monitor without `warnDays` stores none and follows `TLS_WARN_DAYS`.
+- 1.41: links in subscriber mails are `<subscriber id>.<HMAC>`; the unsubscribe token is no longer stored. Schema v3 replaces stored tokens with their SHA-256, so links mailed before the upgrade keep working. Subscriber mails carry a preferences link and their `Idempotency-Key` is `atc-status:<incident>:<event>:<subscriber id>`.
+- 1.41: an unacknowledged `ops.*` alert is no longer mailed again every `ALERT_DEDUPE_MIN`; repeats only raise its counter until it is acknowledged.
 
 - 1.34: API keys use the platform roles `read`, `write`, `readwrite` (default when the role is omitted; a key without a role was rejected before) and `admin`. Creating and changing monitors, checking now, incident updates, planning maintenance and acknowledging alerts now need `write`; deleting and the subscriber routes still need `admin`. Existing `read` and `admin` keys keep working unchanged.
 - 1.34: `/v1/hooks/webhook-out` verifies atc-webhook-out's `v2` signature, which covers the method, the request path and the body; `v1` deliveries (webhook-out before 1.34) are refused with `401 INVALID_SIGNATURE` (was 400). A disabled hook answers `503 HOOK_DISABLED` (documented as 404 before; the code always answered 503).
@@ -100,7 +138,13 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 src/
   application.js            composition root, check loop, retention, lifecycle
   config.js, db.js, types.js
-  domain/status-service.js  monitors, seeding, due checks, incident rules, uptime, public summary
+  domain/status-service.js  monitors, seeding, due checks, incident rules, maintenance, uptime, public summary, feed entries
+  domain/maintenance-calendar.js  recurrence and maintenance span arithmetic
+  domain/subscriber-links.js      HMAC link tokens of subscriber mails
+  domain/subscriber-mailer.js     the subscriber mail queue (SQLite-backed, apart from the checks)
+  domain/digest-worker.js         daily and weekly subscriber digests
+  net/monitor-alerts.js     per-monitor alert routing (e-mail, signed webhook)
+  http/feed.js              RSS 2.0, hand-written and escaped
   store/status-store.js     SQLite statements
   net/checker.js            one HTTP check (guard, pinned address, timeout)
   net/notifier.js           incident e-mails through atc-notify
@@ -112,15 +156,17 @@ test/                       node:test suites
 
 - ICMP checks (raw sockets need extra privileges); keyword checks beyond the first KiB of a body; checks from several regions (needs a second host).
 - Subscriber channels other than e-mail (SMS, chat).
+- Recurrence beyond every day, week or month (no cron rules); occurrences are created one at a time, when the previous one ends.
+- Retries of per-monitor alert webhooks (one attempt; a failure is recorded on the incident).
 - Alert channels other than e-mail.
 
 ## Events
 
-With `WEBHOOK_OUT_URL` set, an opened or closed incident publishes `incident.opened` or `incident.closed` (id, monitor, name, cause, failures; no URL, no error text). Best effort; see [examples/events.md](examples/events.md). The alert hub (`/v1/hooks/webhook-out`) is the receiving side for `ops.*` events, see [examples/operational-alerts.md](examples/operational-alerts.md).
+With `WEBHOOK_OUT_URL` set, an opened or closed incident publishes `incident.opened` or `incident.closed` (id, monitor, name, cause, failures; no URL, no error text), and a certificate expiring soon publishes `monitor.tls_expiring` (monitor, name, expiresAt). Best effort; see [examples/events.md](examples/events.md). The alert hub (`/v1/hooks/webhook-out`) is the receiving side for `ops.*` events, see [examples/operational-alerts.md](examples/operational-alerts.md).
 
 ## Audit events
 
-With `AUDIT_URL` and `AUDIT_API_KEY` set, `atc-status.monitor.upsert` (meta: created, settings) and `atc-status.monitor.delete` and `atc-status.alert.ack` are forwarded with `success`, or `denied` on 403. Details: [examples/audit-events.md](examples/audit-events.md).
+With `AUDIT_URL` and `AUDIT_API_KEY` set, `atc-status.monitor.upsert` (meta: created, settings with alert recipients and the webhook URL reduced to counts and flags), `atc-status.monitor.delete`, `atc-status.incident.update`, `atc-status.incident.postmortem` (meta: set or cleared, length; never the text), `atc-status.maintenance.create`, `atc-status.maintenance.update` (meta: changed field names), `atc-status.maintenance.delete`, `atc-status.alert.ack`, `atc-status.subscriber.delete`, `atc-status.subscriber.preferences` (meta: digest, monitor count) and `atc-status.subscriber.unsubscribe` are forwarded with `success`, or `denied` on 403. Details: [examples/audit-events.md](examples/audit-events.md).
 
 ## Scaling model
 
@@ -128,7 +174,7 @@ With `AUDIT_URL` and `AUDIT_API_KEY` set, `atc-status.monitor.upsert` (meta: cre
 
 ## Observability
 
-Request logs with request id and trace context; incident open/close log lines; `/metrics` (up, latency, open incident per monitor); `/v1/stats`; `/ready`.
+Request logs with request id and trace context; incident open/close log lines; `/metrics` (up, latency, open incident per monitor; `status_subscriber_mail_pending`, `status_subscriber_mail_total{result="sent|retried|failed"}`); `/v1/stats`; `/ready`.
 
 Event publishing is observable as `events_publish_enabled`, `events_publish_total{result="published|sent|dropped|failed"}` and `events_publish_pending`.
 

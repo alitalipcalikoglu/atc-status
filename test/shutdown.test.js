@@ -11,7 +11,7 @@ const ecosystem = createRequire(import.meta.url)('../ecosystem.config.cjs').apps
 test('shutdown: forceExitMs is derived from the longest in-flight operation and the audit drain budget; PM2 and Docker budgets exceed it', () => {
   const c = Config.fromEnv(testEnv());
   assert.equal(c.forceExitMs, 85_000, 'the default budget the ecosystem comment and READINESS state');
-  assert.equal(c.forceExitMs, Config.CHECK_TIMEOUT_MAX_MS + Config.DEFAULT_NOTIFY_TIMEOUT_MS + c.publisherCloseMs + c.auditDrainMs + Config.SHUTDOWN_MARGIN_MS);
+  assert.equal(c.forceExitMs, Config.CHECK_TIMEOUT_MAX_MS + Math.max(Config.DEFAULT_NOTIFY_TIMEOUT_MS, Config.DEFAULT_ALERT_WEBHOOK_TIMEOUT_MS) + c.publisherCloseMs + c.auditDrainMs + Config.SHUTDOWN_MARGIN_MS, 'mail and webhook go out side by side: the longer one counts');
   assert.equal(/** @type {any} */ (Schemas.putMonitor).properties.timeoutMs.maximum, Config.CHECK_TIMEOUT_MAX_MS, 'the schema maximum and the budget agree');
   assert.equal(Config.fromEnv(testEnv({ AUDIT_DRAIN_MS: '30s' })).forceExitMs, 110_000);
   assert.ok(ecosystem.kill_timeout > c.forceExitMs, `kill_timeout ${ecosystem.kill_timeout} must exceed forceExitMs ${c.forceExitMs}`);

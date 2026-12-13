@@ -24,7 +24,7 @@ The target is written as `https://host:port` so the SSRF guard applies as for an
 st -X PUT $STATUS/v1/monitors/shop-cert -d '{"kind":"tls","name":"Shop certificate","url":"https://shop.example.com","warnDays":21,"intervalSec":3600}'
 ```
 
-Fails when the handshake or chain validation fails (`certificate rejected: ...`), when the certificate has expired, or when it expires within `warnDays` (default 14): `certificate expires in 9 days`. Checking once an hour is plenty; the incident opens `failThreshold` checks later (set `failThreshold` to 1 for a certificate).
+Fails when the handshake or chain validation fails (`certificate rejected: ...`) or the certificate has expired. A certificate that expires within `warnDays` (`TLS_WARN_DAYS`, 14, when omitted) passes with a warning: the monitor is `degraded`, `warning` reads `certificate expires in 9 days`, and one `tls_expiring` alert goes out per certificate. Checking once an hour is plenty. Details: [tls-and-alert-routing.md](tls-and-alert-routing.md).
 
 ## Heartbeat: a job tells you it ran
 

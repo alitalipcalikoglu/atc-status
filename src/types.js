@@ -60,6 +60,10 @@
  * @property {Limits} limits
  * @property {{ title: string, cacheSec: number, publicUrl: string|null, maxSubscribers: number }} page
  * @property {string[]} dnsServers
+ * @property {number} tlsWarnDays  TLS_WARN_DAYS: a certificate expiring within this many days makes a tls monitor `degraded`.
+ * @property {AlertWebhook|null} alertWebhook  Per-monitor alert webhooks; null = off.
+ * @property {number} digestHourUtc  DIGEST_HOUR_UTC: when daily and weekly (Monday) digests go out.
+ * @property {string|null} subscriberLinkSecret  SUBSCRIBER_LINK_SECRET: HMAC key of subscriber links; null = a key kept in the database.
  */
 
 /**
@@ -93,6 +97,17 @@
  * @property {string} created_by
  * @property {number} created_at
  * @property {number} updated_at
+ * @property {string|null} [warning]          tls only: why the last passing check warns (the certificate expires soon); null = no warning.
+ * @property {number|null} [cert_expires_at]  tls only: expiry of the certificate seen by the last check.
+ * @property {string|null} [tls_alerted]      tls only: SHA-256 fingerprint of the certificate a `tls_expiring` alert was raised for.
+ * @property {string|null} [alert_route]      JSON {@link AlertRoute}; null = the global recipients.
+ */
+
+/**
+ * @typedef {object} AlertRoute
+ * @property {string[]} emails          Recipients of this monitor's alerts; empty = ALERT_EMAILS.
+ * @property {string|null} webhookUrl   Signed POST per alert (ALERT_WEBHOOK_SECRET); null = none.
+ * @property {'all'|'down_only'} severity  `down_only`: only "down" alerts, no recovery or certificate warnings.
  */
 
 /**
@@ -116,6 +131,8 @@
  * @property {string|null} last_error
  * @property {number} failures
  * @property {string|null} notify_error
+ * @property {string|null} [postmortem]     Plain text, shown on the public page once the incident is closed.
+ * @property {number|null} [postmortem_at]
  */
 
 /**
@@ -136,7 +153,16 @@
  * @property {string|null} notify_error
  */
 
-/** @typedef {{ ok: boolean, status: number|null, latencyMs: number, error: string|null }} CheckResult */
+/**
+ * @typedef {object} CheckResult
+ * @property {boolean} ok
+ * @property {number|null} status
+ * @property {number} latencyMs
+ * @property {string|null} error
+ * @property {string|null} [warning]          A passing check that still needs attention (tls: the certificate expires soon).
+ * @property {number|null} [certExpiresAt]    tls: the certificate's expiry.
+ * @property {string|null} [certFingerprint]  tls: SHA-256 fingerprint of the certificate.
+ */
 
 /** @typedef {import('fastify').FastifyBaseLogger} Logger */
 
@@ -152,6 +178,18 @@ export {};
  * @property {number} ends_at
  * @property {string} created_by
  * @property {number} created_at
+ * @property {string|null} [recurrence]   JSON {@link Recurrence}; null = a one-off window.
+ * @property {string|null} [series]       Id of the first window of a recurring series (its own id otherwise).
+ * @property {number} [occurrence]        1 for the first window of a series.
+ * @property {string|null} [next_id]      The next occurrence once created; '-' when the series is over.
+ * @property {number|null} [updated_at]
+ */
+
+/**
+ * @typedef {object} Recurrence
+ * @property {'day'|'week'|'month'} every
+ * @property {number} [count]   Total occurrences, the first included.
+ * @property {string} [until]   ISO date-time; no occurrence starts after it.
  */
 
 /**
@@ -169,8 +207,32 @@ export {};
  * @property {string} id
  * @property {string} email
  * @property {string} token_hash
- * @property {string} unsub_token
+ * @property {string} unsub_hash    SHA-256 of an unsubscribe token (pre-v3 links, or the HMAC-derived one).
  * @property {number|null} token_at  When the confirmation mail was last sent.
  * @property {number|null} confirmed_at
  * @property {number} created_at
+ * @property {string|null} monitors  JSON array of public monitor ids to hear about; null = all.
+ * @property {'none'|'daily'|'weekly'} digest  `none`: a mail per incident; otherwise one summary per period instead.
+ * @property {number|null} digest_at  When the last digest period was handled.
+ */
+
+/**
+ * @typedef {object} SubscriberMailRow
+ * @property {number} seq
+ * @property {string} subscriber
+ * @property {'incident'|'digest'} kind
+ * @property {string} payload   JSON.
+ * @property {string} idem_key
+ * @property {number} attempts
+ * @property {number} next_at
+ * @property {number} created_at
+ */
+
+/**
+ * @typedef {object} AlertWebhook
+ * @property {string} secret          ALERT_WEBHOOK_SECRET: signs every delivery (v2).
+ * @property {readonly string[]} allowedHosts  ALERT_WEBHOOK_ALLOWED_HOSTS: exact host or parent domain.
+ * @property {boolean} allowPrivate   ALERT_WEBHOOK_ALLOW_PRIVATE.
+ * @property {boolean} allowHttp      ALLOW_INSECURE_URLS (a local install).
+ * @property {number} timeoutMs       ALERT_WEBHOOK_TIMEOUT_MS.
  */

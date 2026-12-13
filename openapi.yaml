@@ -154,6 +154,7 @@ paths:
                       properties:
                         name: { type: string }
                         state: { $ref: "#/components/schemas/State" }
+                        warning: { type: [string, "null"], enum: [tls_expiring, null], description: "`tls_expiring`: the certificate expires within its warning days (state `degraded`)." }
                         uptime24h: { type: [number, "null"] }
                         uptime7d: { type: [number, "null"] }
                         latencyMs: { type: [integer, "null"] }
@@ -167,7 +168,29 @@ paths:
                         openedAt: { type: string, format: date-time }
                         closedAt: { type: [string, "null"], format: date-time }
                         durationSec: { type: integer }
+                        postmortem: { type: [string, "null"], description: Plain text; only once the incident is resolved. }
                         updates: { type: array, items: { type: object, properties: { status: { type: string }, message: { type: string }, at: { type: string, format: date-time } } } }
+  /feed.xml:
+    get:
+      operationId: atc-status.page.feed
+      summary: Public RSS 2.0 feed of incidents and maintenance
+      description: Incidents of public monitors (resolution and post-mortem once closed) and maintenance windows touching them, newest first, names only (no URLs, ids of monitors or error texts). Every value is XML-escaped. Rendered at most once a minute and cached by clients for 60 s.
+      tags: [public]
+      security: []
+      x-stack-visibility: public
+      responses:
+        "200": { description: The feed., headers: { cache-control: { schema: { type: string, const: "public, max-age=60" } } }, content: { application/rss+xml: { schema: { type: string } } } }
+
+  /status/feed.xml:
+    get:
+      operationId: atc-status.page.feedStatus
+      summary: The RSS feed under `/status` (same content as `/feed.xml`; served by the gateway's `/status` route)
+      description: Incidents of public monitors (resolution and post-mortem once closed) and maintenance windows touching them, newest first, names only (no URLs, ids of monitors or error texts). Every value is XML-escaped. Rendered at most once a minute and cached by clients for 60 s.
+      tags: [public]
+      security: []
+      x-stack-visibility: public
+      responses:
+        "200": { description: The feed., headers: { cache-control: { schema: { type: string, const: "public, max-age=60" } } }, content: { application/rss+xml: { schema: { type: string } } } }
 
   /v1/monitors:
     get:
@@ -203,7 +226,7 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
     get:
       operationId: atc-status.monitors.get
-      summary: One monitor with uptime over 24 h, 7 d and 30 d
+      summary: One monitor with uptime over 24 h, 7 d and 30 d (maintenance left out)
       tags: [monitors]
       responses:
         "200":
@@ -217,7 +240,7 @@ paths:
                   monitor: { $ref: "#/components/schemas/Monitor" }
                   uptime:
                     type: object
-                    additionalProperties: { type: object, properties: { checks: { type: integer }, uptime: { type: [number, "null"] }, avgMs: { type: [integer, "null"] }, basis: { type: string, enum: [checks, incidents], description: "`checks` for a window within CHECK_RETENTION_DAYS; a longer window (30d by default) is measured from incident durations, so brief failures below failThreshold do not count" } } }
+                    additionalProperties: { type: object, properties: { checks: { type: integer }, uptime: { type: [number, "null"] }, avgMs: { type: [integer, "null"] }, basis: { type: string, enum: [checks, incidents], description: "`checks`: share of passing checks (24h, 7d); `incidents`: 30d is measured from incident durations (kept INCIDENT_RETENTION_DAYS), so brief failures below failThreshold do not count. Both leave out the time the monitor spent inside its maintenance windows." } } }
                   openIncident: { oneOf: [{ $ref: "#/components/schemas/Incident" }, { type: "null" }] }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -307,6 +330,18 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      operationId: atc-status.incidents.setPostmortem
+      summary: Set or clear the post-mortem of an incident (write)
+      description: "Plain text up to 20 000 characters: control characters are dropped, line breaks kept, and it is escaped wherever it is shown (markdown is shown as typed, never rendered). The public page, its JSON and the RSS feed show it once the incident is resolved. `null` or an empty text clears it. This route accepts bodies up to 128 KiB (above `BODY_LIMIT`)."
+      tags: [incidents]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [postmortem], properties: { postmortem: { type: [string, "null"], maxLength: 20000 } } } } } }
+      responses:
+        "200": { description: The incident., content: { application/json: { schema: { type: object, required: [incident], properties: { incident: { $ref: "#/components/schemas/Incident" } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /v1/incidents/{id}/updates:
     parameters: [{ name: id, in: path, required: true, schema: { type: string, pattern: "^inc_[0-9a-z]{6,12}[0-9a-f]{16}$" } }]
@@ -328,10 +363,16 @@ paths:
   /v1/maintenance:
     get:
       operationId: atc-status.maintenance.list
-      summary: "Maintenance windows: `{ current, past }` (active and planned; past 30 days), a documented exception to `{ items, nextCursor }`"
+      summary: Maintenance windows, one page
+      description: "`state=current` (active now, by start), `upcoming` (not started, soonest first), `past` (ended, newest end first); without `state` every window, newest start first. Since 1.41 this is `{ items, nextCursor }`; the old `{ current, past }` shape is gone."
       tags: [maintenance]
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [current, upcoming, past] } }
+        - { name: limit, in: query, description: "1-100, default 50.", schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
+        - { name: cursor, in: query, description: "`nextCursor` of the previous page (`<ms>~<id>`); anything else is `400 INVALID_CURSOR`.", schema: { type: string, maxLength: 100 } }
       responses:
-        "200": { description: Windows., content: { application/json: { schema: { type: object, required: [current, past], properties: { current: { type: array, items: { $ref: "#/components/schemas/Maintenance" } }, past: { type: array, items: { $ref: "#/components/schemas/Maintenance" } } } } } } }
+        "200": { description: One page., content: { application/json: { schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Maintenance" } }, nextCursor: { type: [string, "null"] } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
     post:
@@ -339,7 +380,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Plan a maintenance window (write)
-      description: While active, failures of the listed monitors (all when `monitors` is empty or null) open no incident and send no alert; the public page shows the window and those monitors as in maintenance. At most 30 days long.
+      description: While active, failures of the listed monitors (all when `monitors` is empty or null) open no incident and send no alert, and uptime leaves that time out; the public page shows the window and those monitors as in maintenance. At most 30 days long. With `recurrence` the next occurrence (same length, title, monitors) is created when this one ends; missed occurrences are skipped; months keep the day, clamped to the month's last day.
       tags: [maintenance]
       requestBody:
         required: true
@@ -355,6 +396,7 @@ paths:
                 monitors: { type: [array, "null"], maxItems: 100, items: { type: string } }
                 startsAt: { type: string, format: date-time }
                 endsAt: { type: string, format: date-time }
+                recurrence: { $ref: "#/components/schemas/Recurrence" }
       responses:
         "201": { description: Planned., content: { application/json: { schema: { type: object, properties: { maintenance: { $ref: "#/components/schemas/Maintenance" } } } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -364,9 +406,37 @@ paths:
 
   /v1/maintenance/{id}:
     parameters: [{ name: id, in: path, required: true, schema: { type: string, pattern: "^mnt_[0-9a-z]{6,12}[0-9a-f]{16}$" } }]
+    patch:
+      operationId: atc-status.maintenance.update
+      summary: Change a window that has not ended (write)
+      description: "Omitted fields keep their value. `endsAt` at or before now on an active window ends it now and keeps it as history. An active window cannot be moved into the future; ended windows are `409 INVALID_STATE`. A changed `recurrence` applies to the occurrences created from this window on; `null` makes it the last one. The free text is `message` (the note shown on the public page)."
+      tags: [maintenance]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                title: { type: string, minLength: 1, maxLength: 120 }
+                message: { type: string, maxLength: 1000 }
+                monitors: { type: [array, "null"], maxItems: 100, items: { type: string } }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+                recurrence: { $ref: "#/components/schemas/Recurrence" }
+      responses:
+        "200": { description: Changed., content: { application/json: { schema: { type: object, required: [maintenance], properties: { maintenance: { $ref: "#/components/schemas/Maintenance" } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
     delete:
       operationId: atc-status.maintenance.delete
-      summary: End or cancel a window (admin)
+      summary: Cancel a window and, if it repeats, its series (admin)
+      description: The window is deleted (its time counts toward uptime again). To end an active window early and keep it as history, PATCH `endsAt`.
       tags: [maintenance]
       responses:
         "204": { description: Removed. }
@@ -394,7 +464,7 @@ paths:
                   nextCursor: { type: [string, "null"], description: Pass as `cursor` for older subscribers; null on the last page. }
                   enabled: { type: boolean }
                   counts: { type: object, properties: { total: { type: integer }, confirmed: { type: integer } } }
-                  items: { type: array, items: { type: object, properties: { id: { type: string }, email: { type: string }, confirmed: { type: boolean }, confirmedAt: { type: [string, "null"], format: date-time }, createdAt: { type: string, format: date-time } } } }
+                  items: { type: array, items: { type: object, properties: { id: { type: string }, email: { type: string }, confirmed: { type: boolean }, confirmedAt: { type: [string, "null"], format: date-time }, createdAt: { type: string, format: date-time }, monitors: { type: [array, "null"], items: { type: string }, description: Public monitor ids the subscriber follows; null = all. }, digest: { type: string, enum: [none, daily, weekly] } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -409,6 +479,45 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/subscribers/{token}/preferences:
+    parameters: [{ name: token, in: path, required: true, description: The link token from a subscriber mail (the credential; no API key)., schema: { type: string, minLength: 20, maxLength: 80 } }]
+    patch:
+      operationId: atc-status.subscribers.setPreferences
+      summary: A subscriber chooses services and a digest (link token)
+      description: "`monitors`: public monitor ids to hear about (null or empty = all). `digest`: `none` = a mail per incident; `daily` / `weekly` = one summary per period at `DIGEST_HOUR_UTC` (weekly on Mondays) instead. Omitted fields keep their value. Rate limited per address (10 per minute)."
+      tags: [subscribers]
+      security: []
+      x-stack-visibility: public
+      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, minProperties: 1, properties: { monitors: { type: [array, "null"], maxItems: 100, items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } } } }
+      responses:
+        "200": { description: The saved preferences., content: { application/json: { schema: { type: object, required: [id, monitors, digest], properties: { id: { type: string }, monitors: { type: [array, "null"], items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { description: Rate limited. }
+
+  /status/preferences/{token}:
+    parameters: [{ name: token, in: path, required: true, schema: { type: string } }]
+    get:
+      operationId: atc-status.page.preferencesPage
+      summary: The preferences link in every subscriber mail (a form; changes nothing)
+      tags: [public]
+      security: []
+      x-stack-visibility: public
+      responses:
+        "200": { description: HTML page with the form (public monitors by name, digest choice)., content: { text/html: { schema: { type: string } } } }
+        "404": { description: HTML page; not a valid link., content: { text/html: { schema: { type: string } } } }
+    post:
+      operationId: atc-status.page.preferences
+      summary: Save the preferences form
+      tags: [public]
+      security: []
+      x-stack-visibility: public
+      requestBody: { required: true, content: { application/x-www-form-urlencoded: { schema: { type: object, properties: { monitor: { type: array, items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } } } }
+      responses:
+        "200": { description: HTML page., content: { text/html: { schema: { type: string } } } }
+        "400": { description: HTML page; not a monitor of this page., content: { text/html: { schema: { type: string } } } }
+        "404": { description: HTML page; not a valid link., content: { text/html: { schema: { type: string } } } }
 
   /status/subscribe:
     post:
@@ -586,10 +695,10 @@ components:
       schema: { type: string, pattern: '^[A-Za-z0-9._:-]{8,255}$' }
     MonitorParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,63}$" } }
   responses:
-    BadRequest: { description: "`VALIDATION_FAILED`, `INVALID_ARGUMENT` or `TARGET_NOT_ALLOWED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    BadRequest: { description: "`VALIDATION_FAILED`, `INVALID_ARGUMENT`, `INVALID_CURSOR` or `TARGET_NOT_ALLOWED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Unauthorized: { description: Missing or invalid API key., headers: { www-authenticate: { schema: { type: string, const: Bearer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Forbidden: { description: "`FORBIDDEN`: role.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-    NotFound: { description: "`MONITOR_NOT_FOUND` or `INCIDENT_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    NotFound: { description: "`MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`, `MAINTENANCE_NOT_FOUND` or `SUBSCRIBER_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Conflict: { description: "`INVALID_STATE` or `LIMIT_EXCEEDED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     MonitorSet: { description: Created (201) or updated (200)., content: { application/json: { schema: { type: object, required: [created, monitor], properties: { created: { type: boolean }, monitor: { $ref: "#/components/schemas/Monitor" }, pingToken: { type: string, description: "Heartbeat monitors on create or rotateToken, once." }, pingPath: { type: string, description: "`/v1/ping/{id}/{token}` for the same cases." } } } } } }
   schemas:
@@ -604,14 +713,31 @@ components:
             code:
               type: string
               description: >-
-                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `TARGET_NOT_ALLOWED` (400);
+                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `INVALID_CURSOR`, `TARGET_NOT_ALLOWED` (400);
                 `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`,
                 `ALERT_NOT_FOUND`, `MAINTENANCE_NOT_FOUND`, `SUBSCRIBER_NOT_FOUND`, `NOT_FOUND` (unknown route, 404);
                 `INVALID_STATE`, `LIMIT_EXCEEDED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED`
                 (429); `HOOK_DISABLED` (no `ALERT_HOOK_SECRET`), `SUBSCRIPTIONS_DISABLED` (503).
             message: { type: string }
             details: {}
-    State: { type: string, enum: [up, down, degraded, unknown, paused, maintenance], description: "`down` = open incident; `degraded` = last check failed, below the threshold; `maintenance` = inside an active maintenance window." }
+    State: { type: string, enum: [up, down, degraded, unknown, paused, maintenance], description: "`down` = open incident; `degraded` = last check failed, below the threshold, or passed with a warning (a TLS certificate expiring within its warning days); `maintenance` = inside an active maintenance window." }
+    Recurrence:
+      type: [object, "null"]
+      additionalProperties: false
+      required: [every]
+      description: "Repeat the window every day, week or month. `count`: total occurrences, the first included; `until`: no occurrence starts after it. A window may not last longer than its period (1, 7 or 28 days)."
+      properties:
+        every: { type: string, enum: [day, week, month] }
+        count: { type: integer, minimum: 2, maximum: 1000 }
+        until: { type: string, format: date-time }
+    AlertRoute:
+      type: [object, "null"]
+      additionalProperties: false
+      description: "Where this monitor's alerts go; null = ALERT_EMAILS. `emails` (empty = ALERT_EMAILS, at most 10); `webhookUrl`: a signed POST per alert (needs ALERT_WEBHOOK_SECRET; host on ALERT_WEBHOOK_ALLOWED_HOSTS; https unless ALLOW_INSECURE_URLS); `severity: down_only` sends only the \"down\" alert (no recovery, no certificate warning)."
+      properties:
+        emails: { type: array, maxItems: 10, items: { type: string } }
+        webhookUrl: { type: [string, "null"], maxLength: 2000 }
+        severity: { type: string, enum: [all, down_only] }
     MonitorSettings:
       type: object
       additionalProperties: false
@@ -623,7 +749,7 @@ components:
         url: { type: string, minLength: 1, maxLength: 2000, description: "http/tcp/tls: an http(s) URL; dns: a host name such as example.com." }
         method: { type: string, enum: [GET, HEAD] }
         expectText: { type: [string, "null"], maxLength: 200, description: "http with GET: text the first KiB of the body must contain; dns: text one of the records must contain (e.g. the expected address)." }
-        warnDays: { type: integer, minimum: 1, maximum: 365, description: "tls only, default 14: fail when the certificate expires within this many days." }
+        warnDays: { type: [integer, "null"], minimum: 1, maximum: 365, description: "tls only: a certificate expiring within this many days makes the monitor `degraded` and raises one `tls_expiring` alert per certificate (no incident; an expired one fails). Null or omitted: TLS_WARN_DAYS (14)." }
         graceSec: { type: integer, minimum: 0, maximum: 86400, description: "heartbeat only, default 60: how late a ping may be." }
         rotateToken: { type: boolean, description: "heartbeat only: issue a new ping token (shown once in the response); the old one stops working." }
         intervalSec: { type: integer, minimum: 10, maximum: 86400 }
@@ -632,6 +758,7 @@ components:
         failThreshold: { type: integer, minimum: 1, maximum: 20, description: Failed checks in a row that open an incident. }
         public: { type: boolean, description: Shown on the public status page (by name only). }
         paused: { type: boolean }
+        alerts: { $ref: "#/components/schemas/AlertRoute" }
     Monitor:
       type: object
       properties:
@@ -659,6 +786,9 @@ components:
         nextCheckAt: { type: [string, "null"], format: date-time }
         uptime24h: { type: [number, "null"] }
         avgLatency24hMs: { type: [integer, "null"] }
+        warning: { type: [string, "null"], description: "tls: why the last passing check warns (e.g. `certificate expires in 9 days`)." }
+        certExpiresAt: { type: [string, "null"], format: date-time, description: "tls: expiry of the certificate the last check saw." }
+        alerts: { $ref: "#/components/schemas/AlertRoute" }
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
@@ -698,8 +828,13 @@ components:
         startsAt: { type: string, format: date-time }
         endsAt: { type: string, format: date-time }
         state: { type: string, enum: [planned, active, ended] }
+        recurrence: { $ref: "#/components/schemas/Recurrence" }
+        series: { type: string, description: Id of the first window of the series (its own id for a one-off window). }
+        occurrence: { type: integer, description: 1 for the first window of a series. }
+        nextId: { type: [string, "null"], description: The next occurrence once it exists. }
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
     IncidentUpdate:
       type: object
       properties:
@@ -719,4 +854,6 @@ components:
         cause: { type: string }
         lastError: { type: [string, "null"] }
         failures: { type: integer }
-        notifyError: { type: [string, "null"] }
+        notifyError: { type: [string, "null"], description: "What failed when alerting (`opened: email: …; webhook: …`)." }
+        postmortem: { type: [string, "null"] }
+        postmortemAt: { type: [string, "null"], format: date-time }

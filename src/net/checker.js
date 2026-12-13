@@ -10,7 +10,8 @@ import { CallError, HttpCaller, NetGuard } from '@atc-web/atc-service-core/http'
  * Performs one check, by the monitor's kind:
  * - `http`: a request; the status must be expected and, with `expect_text`, the first KiB of the body must contain the text.
  * - `tcp`: the port accepts a connection.
- * - `tls`: the handshake succeeds with a valid certificate that does not expire within `warn_days`.
+ * - `tls`: the handshake succeeds with a valid, unexpired certificate. One expiring within `warn_days`
+ *   (TLS_WARN_DAYS when the monitor sets none) passes with a warning: the monitor shows `degraded`.
  * - `dns`: the name resolves to at least one record of the type; with `expect_text`, one record must contain it.
  * - `heartbeat`: a ping arrived within interval plus grace (nothing is contacted).
  * Targets of monitors created through the API pass the SSRF guard (TARGET_* rules); monitors seeded
@@ -28,9 +29,11 @@ export class Checker {
    * @param {(target: any, method: string, headers: Record<string, string>, body: string, timeoutMs: number, label?: string) => Promise<{ httpStatus: number, response?: string }>} [o.send]
    * @param {import('node:tls').ConnectionOptions} [o.tlsOptions]  Extra TLS options (tests pass a private CA).
    * @param {string[]} [o.dnsServers]  Resolvers for dns monitors (DNS_SERVERS); the system's when empty.
+   * @param {number} [o.tlsWarnDays]  TLS_WARN_DAYS: the warning threshold of tls monitors without their own `warn_days`.
    * @param {() => number} [o.now]
    */
-  constructor({ guard, trusted = new NetGuard({ allowHttp: true, allowPrivate: true }), send = HttpCaller.send, tlsOptions = {}, dnsServers = [], now = Date.now }) {
+  constructor({ guard, trusted = new NetGuard({ allowHttp: true, allowPrivate: true }), send = HttpCaller.send, tlsOptions = {}, dnsServers = [], tlsWarnDays = 14, now = Date.now }) {
+    this.tlsWarnDays = tlsWarnDays;
     this.dnsServers = dnsServers;
     this.guard = guard;
     this.trusted = trusted;
@@ -42,7 +45,7 @@ export class Checker {
   /** @param {MonitorRow} m @returns {Promise<CheckResult>} */
   async check(m) {
     const started = performance.now();
-    /** @type {{ ok: boolean, status: number|null, error: string|null }} */
+    /** @type {Omit<CheckResult, 'latencyMs'>} */
     let r;
     if (m.kind === 'heartbeat') r = this.#heartbeat(m);
     else if (m.kind === 'dns') r = await this.#dns(m);
@@ -123,18 +126,22 @@ export class Checker {
     });
   }
 
-  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {MonitorRow} m @returns {Promise<{ ok: boolean, status: null, error: string|null }>} */
+  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {MonitorRow} m @returns {Promise<Omit<CheckResult, 'latencyMs'>>} */
   #tls(vetted, m) {
     return new Promise((resolve) => {
       const socket = tlsConnect({ host: vetted.address, port: Number(vetted.url.port) || 443, servername: vetted.url.hostname.replace(/^\[|\]$/g, ''), ...this.tlsOptions });
-      const done = (/** @type {string|null} */ error) => { socket.destroy(); resolve({ ok: error === null, status: null, error }); };
+      const done = (/** @type {string|null} */ error, /** @type {Partial<CheckResult>} */ extra = {}) => { socket.destroy(); resolve({ ok: error === null, status: null, error, ...extra }); };
       socket.setTimeout(m.timeout_ms, () => done(`timed out after ${m.timeout_ms}ms`));
       socket.once('secureConnect', () => {
-        const left = Math.floor((Date.parse(socket.getPeerCertificate().valid_to) - this.now()) / Checker.DAY);
+        const cert = socket.getPeerCertificate();
+        const expires = Date.parse(cert.valid_to);
+        const left = Math.floor((expires - this.now()) / Checker.DAY);
+        const seen = { certExpiresAt: Number.isNaN(expires) ? null : expires, certFingerprint: cert.fingerprint256 ?? null };
         if (!socket.authorized) done(`certificate rejected: ${socket.authorizationError}`.slice(0, 300));
         else if (Number.isNaN(left)) done('certificate has no expiry date');
-        else if (left < (m.warn_days ?? 14)) done(left < 0 ? 'certificate has expired' : `certificate expires in ${left} days`);
-        else done(null);
+        else if (expires <= this.now()) done('certificate has expired', seen);
+        else if (left < (m.warn_days ?? this.tlsWarnDays)) done(null, { ...seen, warning: `certificate expires in ${left} days` });
+        else done(null, seen);
       });
       socket.once('error', (err) => done(`handshake failed: ${err.message}`.slice(0, 300)));
     });

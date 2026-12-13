@@ -5,7 +5,10 @@ import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { StatusError } from '../domain/errors.js';
+import { StatusService } from '../domain/status-service.js';
+import { SubscriberLinks } from '../domain/subscriber-links.js';
 import { ApiKeyAuth } from './api-key-auth.js';
+import { Feed } from './feed.js';
 import { Schemas } from './schemas.js';
 import { StatusPage } from './status-page.js';
 import { Views } from './views.js';
@@ -23,6 +26,7 @@ import { AuditMetrics } from '../audit-metrics.js';
  */
 export class StatusApi {
   static READY_CACHE_MS = 10_000;
+  static POSTMORTEM_BODY_LIMIT = 128 * 1024;
 
   /**
    * @param {object} deps
@@ -35,8 +39,10 @@ export class StatusApi {
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
    * @param {import('../events/event-publisher.js').EventPublisher} [deps.publisher]
    * @param {import('../net/outbound-heartbeat.js').OutboundHeartbeat} [deps.heartbeat]
+   * @param {import('../domain/subscriber-mailer.js').SubscriberMailer|null} [deps.mailer]
    */
-  constructor({ config, audit, publisher, heartbeat, service, alerts, db, version, logger }) {
+  constructor({ config, audit, publisher, heartbeat, service, alerts, db, version, logger, mailer }) {
+    this.mailer = mailer ?? null;
     this.alerts = alerts;
     this.config = config;
     this.audit = audit;
@@ -77,9 +83,10 @@ export class StatusApi {
       extra: () => ({ monitors: this.service.store.count(), checker: this.service.stopping.signal.aborted ? 'stopped' : 'running', notify: config.notify ? 'enabled' : 'disabled', alertHook: config.alertHookSecret ? 'enabled' : 'disabled' }),
     });
     registerOpenApi(app, new URL('../../openapi.yaml', import.meta.url));
-    registerInfo(app, { service: 'atc-status', version: this.version, capabilities: ['http-checks', 'tcp-tls-heartbeat-checks', 'dns-checks', 'maintenance-windows', 'incident-updates', ...(this.service.subscriptionsEnabled ? ['status-subscriptions'] : []), 'incidents', 'alert-hub', 'email-alerts', 'public-status-page', 'seeded-monitors', 'ssrf-guard'], schemaVersion: this.db.schemaVersion });
+    registerInfo(app, { service: 'atc-status', version: this.version, capabilities: ['http-checks', 'tcp-tls-heartbeat-checks', 'dns-checks', 'maintenance-windows', 'recurring-maintenance', 'incident-updates', 'postmortems', 'rss-feed', 'tls-expiry-warnings', 'per-monitor-alert-routing', ...(config.alertWebhook ? ['alert-webhooks'] : []), ...(this.service.subscriptionsEnabled ? ['status-subscriptions', 'subscriber-preferences', 'subscriber-digests'] : []), 'incidents', 'alert-hub', 'email-alerts', 'public-status-page', 'seeded-monitors', 'ssrf-guard'], schemaVersion: this.db.schemaVersion });
     this.#registerPublic(app);
     await app.register((hooks) => this.#registerHooks(hooks));
+    await app.register((subs) => this.#registerSubscriberApi(subs));
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
@@ -94,6 +101,9 @@ export class StatusApi {
     const limited = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
     const token = (/** @type {FastifyRequest} */ r) => /** @type {{ token: string }} */ (r.params).token;
     const valid = (/** @type {string} */ t) => /^[A-Za-z0-9_-]{20,64}$/.test(t);
+    const link = (/** @type {string} */ t) => SubscriberLinks.wellFormed(t);
+    /** The subscriber a link route acted on, for the audit event (the route only knows the token). */
+    const subscriberTarget = (/** @type {FastifyRequest} */ r) => ({ type: 'subscriber', id: String(/** @type {any} */ (r).auditSubscriber ?? '') });
     // Status page subscriptions: a form post, a confirmation link (a GET shows a button, the POST acts, so link scanners do nothing), an unsubscribe link.
     hooks.post('/status/subscribe', limited, async (request, reply) => {
       const email = new URLSearchParams(typeof request.body === 'string' ? request.body : '').get('email') ?? '';
@@ -113,10 +123,34 @@ export class StatusApi {
       try { if (!valid(token(request))) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'bad token'); this.service.confirmSubscriber(token(request)); } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return page(reply, 404, 'Link not valid', 'This link is not valid or was already used.'); throw err; }
       return page(reply, 200, 'Subscribed', 'You will get an e-mail when a service on this page goes down or recovers. Every mail has an unsubscribe link.');
     });
-    hooks.get('/status/unsubscribe/:token', limited, async (request, reply) => (valid(token(request)) ? page(reply, 200, 'Unsubscribe', 'Stop the status e-mails?', '<form method="post"><button type="submit">Unsubscribe</button></form>') : page(reply, 404, 'Link not valid', 'This link is not valid.')));
-    hooks.post('/status/unsubscribe/:token', limited, async (request, reply) => {
-      try { if (!valid(token(request))) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'bad token'); this.service.unsubscribe(token(request)); } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.'); throw err; }
+    hooks.get('/status/unsubscribe/:token', limited, async (request, reply) => (link(token(request)) ? page(reply, 200, 'Unsubscribe', 'Stop the status e-mails?', '<form method="post"><button type="submit">Unsubscribe</button></form>') : page(reply, 404, 'Link not valid', 'This link is not valid.')));
+    hooks.post('/status/unsubscribe/:token', { config: { ...limited.config, audit: AuditClient.route('atc-status.subscriber.unsubscribe', subscriberTarget) } }, async (request, reply) => {
+      try { if (!link(token(request))) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'bad token'); /** @type {any} */ (request).auditSubscriber = this.service.unsubscribe(token(request)); } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.'); throw err; }
       return page(reply, 200, 'Unsubscribed', 'You will not get status e-mails any more.');
+    });
+    // Preferences from the link in every subscriber mail: which services, and a mail per incident or a daily/weekly summary.
+    const notValid = (/** @type {FastifyReply} */ reply) => page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.');
+    hooks.get('/status/preferences/:token', limited, async (request, reply) => {
+      if (!link(token(request))) return notValid(reply);
+      try {
+        const s = this.service.subscriberOf(token(request));
+        return page(reply, 200, 'Your status e-mails', `Choose what ${s.email} hears about.`, StatusPage.preferencesForm(this.service.publicMonitors(), StatusService.preferencesOf(s)));
+      } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return notValid(reply); throw err; }
+    });
+    hooks.post('/status/preferences/:token', { config: { ...limited.config, audit: AuditClient.route('atc-status.subscriber.preferences', subscriberTarget) } }, async (request, reply) => {
+      if (!link(token(request))) return notValid(reply);
+      const form = new URLSearchParams(typeof request.body === 'string' ? request.body : '');
+      const digest = /** @type {'none'|'daily'|'weekly'} */ (form.get('digest') ?? 'none');
+      try {
+        const r = this.service.setPreferences(token(request), { monitors: form.getAll('monitor').slice(0, 100), digest });
+        /** @type {any} */ (request).auditSubscriber = r.id;
+      } catch (err) {
+        const code = /** @type {StatusError} */ (err).code;
+        if (code === 'SUBSCRIBER_NOT_FOUND') return notValid(reply);
+        if (code === 'INVALID_ARGUMENT') return page(reply, 400, 'Not saved', /** @type {Error} */ (err).message);
+        throw err;
+      }
+      return page(reply, 200, 'Saved', 'Your choices are saved. Every mail has a link back to this page.');
     });
     // Signed, but every request costs an HMAC: a flood of bad signatures is cut off here.
     hooks.post('/v1/hooks/webhook-out', { config: { rateLimit: { max: 300, timeWindow: '1 minute' } } }, async (request, reply) => {
@@ -126,8 +160,26 @@ export class StatusApi {
     });
   }
 
+  /**
+   * `PATCH /v1/subscribers/:token/preferences`: the JSON form of the preferences page. The link token is
+   * the credential (no API key), so it is rate limited per address like the other subscriber links.
+   * @param {FastifyInstance} subs
+   */
+  async #registerSubscriberApi(subs) {
+    await subs.register(rateLimit, { global: false, errorResponseBuilder: (_r, c) => Object.assign(new Error(`rate limit exceeded, retry in ${c.after}`), { statusCode: 429, code: 'RATE_LIMITED' }) });
+    subs.patch('/v1/subscribers/:token/preferences', {
+      config: { rateLimit: { max: 10, timeWindow: '1 minute' }, audit: AuditClient.route('atc-status.subscriber.preferences', (_r, b) => ({ type: 'subscriber', id: b?.id ?? '' }), (_r, b) => ({ digest: b?.digest, monitors: b?.monitors?.length ?? 'all' })) },
+      schema: { params: { type: 'object', properties: { token: { type: 'string', minLength: 20, maxLength: 80 } }, required: ['token'] }, body: Schemas.preferences },
+    }, async (request) => {
+      const { token } = /** @type {{ token: string }} */ (request.params);
+      if (!SubscriberLinks.wellFormed(token)) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'this link is not valid');
+      return this.service.setPreferences(token, /** @type {any} */ (request.body));
+    });
+  }
+
   /** @param {FastifyInstance} app */
   #registerPublic(app) {
+    const { config } = this;
     const cache = `public, max-age=${this.config.page.cacheSec}`;
     // Heartbeats: a cron job or script pings its monitor; the token in the path is the credential (no API key).
     app.route({
@@ -146,6 +198,21 @@ export class StatusApi {
       reply.header('cache-control', cache).header('access-control-allow-origin', '*');
       return this.service.publicSummary();
     });
+    // RSS 2.0 of incidents and maintenance on public monitors; rendered at most once a minute. Also under /status,
+    // so the gateway's /status route (the only public prefix of this service) serves it.
+    app.get('/feed.xml', { logLevel: 'warn' }, (_request, reply) => this.#feed(reply));
+    app.get('/status/feed.xml', { logLevel: 'warn' }, (_request, reply) => this.#feed(reply));
+  }
+
+  /** @param {FastifyReply} reply */
+  async #feed(reply) {
+    const { config } = this;
+    const s = this.service;
+    const now = s.now();
+    if (!s.feedCache || now - s.feedCache.at >= StatusService.FEED_CACHE_MS) {
+      s.feedCache = { at: now, value: Feed.render({ title: config.page.title, link: `${config.page.publicUrl ?? ''}/status`, updatedAt: now, entries: s.feedEntries() }) };
+    }
+    return reply.header('cache-control', `public, max-age=${StatusService.FEED_CACHE_MS / 1000}`).type('application/rss+xml; charset=utf-8').send(s.feedCache.value);
   }
 
   /** @param {FastifyInstance} api */
@@ -166,7 +233,7 @@ export class StatusApi {
 
     api.get('/monitors', read, async () => ({ items: s.list().map((m) => Views.monitor(m, s)), nextCursor: null }));
 
-    api.put('/monitors/:id', { config: { audit: AuditClient.route('atc-status.monitor.upsert', target, (r, b) => ({ created: b?.created, settings: r.body })) }, ...write, schema: { params: Schemas.monitorParams, body: Schemas.putMonitor } }, async (request, reply) => {
+    api.put('/monitors/:id', { config: { audit: AuditClient.route('atc-status.monitor.upsert', target, (r, b) => ({ created: b?.created, settings: StatusApi.auditSettings(r.body) })) }, ...write, schema: { params: Schemas.monitorParams, body: Schemas.putMonitor } }, async (request, reply) => {
       const { monitor, created, pingToken } = s.put(mid(request), /** @type {any} */ (request.body ?? {}), request.apiKey.id);
       return reply.code(created ? 201 : 200).send({ created, monitor: Views.monitor(monitor, s), ...(pingToken ? { pingToken, pingPath: `/v1/ping/${monitor.id}/${pingToken}` } : {}) });
     });
@@ -175,6 +242,12 @@ export class StatusApi {
       const m = s.get(mid(request));
       const open = s.store.openOf(m.id);
       return { monitor: Views.monitor(m, s), uptime: { '24h': s.uptime(m.id, 1), '7d': s.uptime(m.id, 7), '30d': s.uptime(m.id, 30) }, openIncident: open ? Views.incident(open, s.now()) : null };
+    });
+
+    // A post-mortem may be 20 000 characters: up to 6 bytes each once JSON-escaped, so this route takes more than BODY_LIMIT.
+    api.patch('/incidents/:id', { bodyLimit: Math.max(this.config.bodyLimit, StatusApi.POSTMORTEM_BODY_LIMIT), config: { audit: AuditClient.route('atc-status.incident.postmortem', (r) => ({ type: 'incident', id: mid(r) }), (r) => ({ postmortem: /** @type {any} */ (r.body).postmortem === null ? 'cleared' : 'set', length: /** @type {any} */ (r.body).postmortem?.length ?? 0 })) }, ...write, schema: { params: Schemas.incidentParams, body: Schemas.patchIncident } }, async (request) => {
+      const i = s.setPostmortem(mid(request), /** @type {{ postmortem: string|null }} */ (request.body).postmortem);
+      return { incident: Views.incident(i, s.now()) };
     });
 
     api.delete('/monitors/:id', { config: { audit: AuditClient.route('atc-status.monitor.delete', target) }, ...admin, schema: { params: Schemas.monitorParams } }, async (request, reply) => {
@@ -218,7 +291,13 @@ export class StatusApi {
     });
 
     // ---- maintenance windows
-    api.get('/maintenance', read, async () => { const r = s.listMaintenance(); const now = s.now(); return { current: r.current.map((w) => Views.maintenance(w, now)), past: r.past.map((w) => Views.maintenance(w, now)) }; });
+    api.get('/maintenance', { ...read, schema: { querystring: Schemas.maintenanceQuery } }, async (request) => {
+      const q = /** @type {{ state?: 'current'|'upcoming'|'past', limit?: string, cursor?: string }} */ (request.query);
+      const r = s.listMaintenance({ state: q.state, limit: q.limit ? Number(q.limit) : 50, cursor: q.cursor });
+      const now = s.now();
+      return { items: r.items.map((w) => Views.maintenance(w, now)), nextCursor: r.nextCursor };
+    });
+    api.patch('/maintenance/:id', { config: { audit: AuditClient.route('atc-status.maintenance.update', (r) => ({ type: 'maintenance', id: mid(r) }), (r) => ({ fields: Object.keys(/** @type {object} */ (r.body)).sort() })) }, ...write, schema: { params: Schemas.maintenanceParams, body: Schemas.patchMaintenance } }, async (request) => ({ maintenance: Views.maintenance(s.updateMaintenance(mid(request), /** @type {any} */ (request.body)), s.now()) }));
     api.post('/maintenance', { config: { idempotent: true, audit: AuditClient.route('atc-status.maintenance.create', (_r, b) => ({ type: 'maintenance', id: b?.maintenance?.id ?? '' }), (r) => ({ startsAt: /** @type {any} */ (r.body).startsAt, endsAt: /** @type {any} */ (r.body).endsAt })) }, ...write, schema: { body: Schemas.createMaintenance } }, async (request, reply) => reply.code(201).send({ maintenance: Views.maintenance(s.createMaintenance(/** @type {any} */ (request.body), request.apiKey.id), s.now()) }));
     api.delete('/maintenance/:id', { config: { audit: AuditClient.route('atc-status.maintenance.delete', (r) => ({ type: 'maintenance', id: mid(r) })) }, ...admin, schema: { params: Schemas.maintenanceParams } }, async (request, reply) => { s.deleteMaintenance(mid(request)); return reply.code(204).send(); });
 
@@ -247,6 +326,17 @@ export class StatusApi {
     api.get('/stats', read, async () => s.stats());
   }
 
+  /**
+   * Monitor settings for the audit event: alert recipients and the webhook URL are reduced to counts
+   * and flags (addresses are personal data, a URL may carry a token).
+   * @param {unknown} body
+   */
+  static auditSettings(body) {
+    const b = /** @type {Record<string, any>} */ (body ?? {});
+    if (!b.alerts) return b;
+    return { ...b, alerts: { emails: b.alerts.emails?.length ?? 0, webhook: Boolean(b.alerts.webhookUrl), severity: b.alerts.severity ?? 'all' } };
+  }
+
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
@@ -268,6 +358,7 @@ export class StatusApi {
         ...AuditMetrics.lines(this.audit),
         ...(this.publisher?.metricLines() ?? []),
         ...(this.heartbeat?.metricLines() ?? []),
+        ...(this.mailer?.metricLines() ?? []),
         '# HELP status_alerts_open Alerts that are not acknowledged yet, by severity.',
         '# TYPE status_alerts_open gauge',
         `status_alerts_open{severity="critical"} ${s.store.alertCounts().critical}`,

@@ -1,5 +1,3 @@
-import { randomBytes } from 'node:crypto';
-
 /** @typedef {import('../types.js').MonitorRow} MonitorRow */
 /** @typedef {import('../types.js').CheckRow} CheckRow */
 /** @typedef {import('../types.js').IncidentRow} IncidentRow */
@@ -15,15 +13,16 @@ export class StatusStore {
       monitor: raw.prepare('SELECT * FROM monitors WHERE id = ?'),
       monitors: raw.prepare('SELECT * FROM monitors ORDER BY id'),
       count: raw.prepare('SELECT COUNT(*) AS n FROM monitors'),
-      insert: raw.prepare(`INSERT INTO monitors (id, name, description, kind, dns_type, url, method, expect_text, warn_days, grace_sec, ping_hash, interval_sec, timeout_ms, expect_status, fail_threshold, public, paused, origin, next_at, created_by, created_at, updated_at)
-        VALUES (:id, :name, :description, :kind, :dns_type, :url, :method, :expect_text, :warn_days, :grace_sec, :ping_hash, :interval_sec, :timeout_ms, :expect_status, :fail_threshold, :public, :paused, :origin, :next_at, :created_by, :created_at, :updated_at)`),
+      insert: raw.prepare(`INSERT INTO monitors (id, name, description, kind, dns_type, url, method, expect_text, warn_days, grace_sec, ping_hash, interval_sec, timeout_ms, expect_status, fail_threshold, public, paused, origin, next_at, created_by, created_at, updated_at, alert_route)
+        VALUES (:id, :name, :description, :kind, :dns_type, :url, :method, :expect_text, :warn_days, :grace_sec, :ping_hash, :interval_sec, :timeout_ms, :expect_status, :fail_threshold, :public, :paused, :origin, :next_at, :created_by, :created_at, :updated_at, :alert_route)`),
       update: raw.prepare(`UPDATE monitors SET name = :name, description = :description, dns_type = :dns_type, url = :url, method = :method, expect_text = :expect_text, warn_days = :warn_days, grace_sec = :grace_sec, ping_hash = :ping_hash, interval_sec = :interval_sec, timeout_ms = :timeout_ms,
-        expect_status = :expect_status, fail_threshold = :fail_threshold, public = :public, paused = :paused, next_at = :next_at, updated_at = :updated_at WHERE id = :id`),
+        expect_status = :expect_status, fail_threshold = :fail_threshold, public = :public, paused = :paused, next_at = :next_at, updated_at = :updated_at, alert_route = :alert_route WHERE id = :id`),
+      tlsAlerted: raw.prepare('UPDATE monitors SET tls_alerted = ? WHERE id = ?'),
       delete: raw.prepare('DELETE FROM monitors WHERE id = ?'),
       ping: raw.prepare('UPDATE monitors SET last_ping_at = ? WHERE id = ?'),
       due: raw.prepare('SELECT * FROM monitors WHERE paused = 0 AND next_at <= ? ORDER BY next_at LIMIT ?'),
       claim: raw.prepare('UPDATE monitors SET next_at = ? WHERE id = ? AND next_at = ?'),
-      result: raw.prepare('UPDATE monitors SET consecutive_failures = ?, last_check_at = ?, last_ok = ?, last_status = ?, last_latency_ms = ?, last_error = ? WHERE id = ?'),
+      result: raw.prepare('UPDATE monitors SET consecutive_failures = ?, last_check_at = ?, last_ok = ?, last_status = ?, last_latency_ms = ?, last_error = ?, warning = ?, cert_expires_at = COALESCE(?, cert_expires_at) WHERE id = ?'),
       insertCheck: raw.prepare('INSERT INTO checks (monitor, at, ok, status, latency_ms, error) VALUES (?, ?, ?, ?, ?, ?)'),
       checks: raw.prepare('SELECT * FROM checks WHERE monitor = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
       window: raw.prepare('SELECT COUNT(*) AS total, SUM(ok) AS ok, AVG(CASE WHEN ok = 1 THEN latency_ms END) AS avg_ms FROM checks WHERE monitor = ? AND at >= ?'),
@@ -39,7 +38,8 @@ export class StatusStore {
       notifyError: raw.prepare('UPDATE incidents SET notify_error = ? WHERE id = ?'),
       pruneIncidents: raw.prepare('DELETE FROM incidents WHERE closed_at IS NOT NULL AND closed_at < ?'),
       alert: raw.prepare('SELECT * FROM alerts WHERE id = ?'),
-      alertRecent: raw.prepare('SELECT * FROM alerts WHERE type = ? AND dedupe_key = ? AND last_at >= ? ORDER BY last_at DESC LIMIT 1'),
+      alertLatest: raw.prepare('SELECT * FROM alerts WHERE type = ? AND dedupe_key = ? ORDER BY last_at DESC, id DESC LIMIT 1'),
+      alertOpenOf: raw.prepare('SELECT * FROM alerts WHERE type = ? AND dedupe_key = ? AND acked_at IS NULL ORDER BY last_at DESC, id DESC LIMIT 1'),
       alertInsert: raw.prepare('INSERT INTO alerts (id, type, dedupe_key, severity, title, message, data, source, count, first_at, last_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'),
       alertBump: raw.prepare('UPDATE alerts SET count = count + 1, last_at = ?, message = ?, data = ? WHERE id = ?'),
       alertAck: raw.prepare('UPDATE alerts SET acked_at = ?, acked_by = ? WHERE id = ? AND acked_at IS NULL'),
@@ -47,22 +47,40 @@ export class StatusStore {
       alertOpen: raw.prepare('SELECT COUNT(*) AS n, SUM(CASE WHEN severity = \'critical\' THEN 1 ELSE 0 END) AS critical FROM alerts WHERE acked_at IS NULL'),
       alertPrune: raw.prepare('DELETE FROM alerts WHERE acked_at IS NOT NULL AND acked_at < ?'),
       since: raw.prepare('SELECT COUNT(*) AS n FROM incidents WHERE opened_at >= ?'),
-      maintInsert: raw.prepare('INSERT INTO maintenance (id, title, message, monitors, starts_at, ends_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+      maintInsert: raw.prepare('INSERT INTO maintenance (id, title, message, monitors, starts_at, ends_at, created_by, created_at, recurrence, series, occurrence, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+      maintUpdate: raw.prepare('UPDATE maintenance SET title = ?, message = ?, monitors = ?, starts_at = ?, ends_at = ?, recurrence = ?, updated_at = ? WHERE id = ?'),
+      maintDue: raw.prepare('SELECT * FROM maintenance WHERE recurrence IS NOT NULL AND next_id IS NULL AND ends_at <= ? ORDER BY ends_at LIMIT 100'),
+      maintNext: raw.prepare('UPDATE maintenance SET next_id = ? WHERE id = ? AND next_id IS NULL'),
+      maintOverlapping: raw.prepare('SELECT starts_at, ends_at, monitors FROM maintenance WHERE ends_at > ? AND starts_at < ? ORDER BY starts_at LIMIT 1000'),
       maintGet: raw.prepare('SELECT * FROM maintenance WHERE id = ?'),
       maintDelete: raw.prepare('DELETE FROM maintenance WHERE id = ?'),
       maintCurrent: raw.prepare('SELECT * FROM maintenance WHERE ends_at > ? ORDER BY starts_at, id'),
-      maintPast: raw.prepare('SELECT * FROM maintenance WHERE ends_at <= ? AND ends_at > ? ORDER BY ends_at DESC, id LIMIT ?'),
       maintPrune: raw.prepare('DELETE FROM maintenance WHERE ends_at < ?'),
       updInsert: raw.prepare('INSERT INTO incident_updates (incident, at, status, message, by) VALUES (?, ?, ?, ?, ?)'),
       updOf: raw.prepare('SELECT * FROM incident_updates WHERE incident = ? ORDER BY seq'),
       subByEmail: raw.prepare('SELECT * FROM subscribers WHERE email = ?'),
       subByToken: raw.prepare('SELECT * FROM subscribers WHERE token_hash = ?'),
-      subInsert: raw.prepare('INSERT INTO subscribers (id, email, token_hash, unsub_token, confirmed_at, created_at, token_at) VALUES (?, ?, ?, ?, NULL, ?, ?)'),
-      subByUnsub: raw.prepare('SELECT * FROM subscribers WHERE unsub_token = ?'),
+      subInsert: raw.prepare('INSERT INTO subscribers (id, email, token_hash, unsub_hash, confirmed_at, created_at, token_at) VALUES (?, ?, ?, ?, NULL, ?, ?)'),
+      subById: raw.prepare('SELECT * FROM subscribers WHERE id = ?'),
+      subByUnsub: raw.prepare('SELECT * FROM subscribers WHERE unsub_hash = ?'),
+      subPrefs: raw.prepare('UPDATE subscribers SET monitors = ?, digest = ? WHERE id = ?'),
+      subDigestDue: raw.prepare('SELECT * FROM subscribers WHERE digest = ? AND confirmed_at IS NOT NULL AND COALESCE(digest_at, confirmed_at) < ? ORDER BY id LIMIT ?'),
+      subDigestAt: raw.prepare('UPDATE subscribers SET digest_at = ? WHERE id = ?'),
+      mailEnqueueIncident: raw.prepare(`INSERT OR IGNORE INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at)
+        SELECT id, 'incident', :payload, :key || ':' || id, :at, :at FROM subscribers
+        WHERE confirmed_at IS NOT NULL AND digest = 'none' AND (monitors IS NULL OR EXISTS (SELECT 1 FROM json_each(subscribers.monitors) WHERE value = :monitor))`),
+      mailEnqueue: raw.prepare('INSERT OR IGNORE INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+      mailClaim: raw.prepare('UPDATE subscriber_mails SET next_at = ?, attempts = attempts + 1 WHERE seq = (SELECT seq FROM subscriber_mails WHERE next_at <= ? ORDER BY next_at, seq LIMIT 1) RETURNING *'),
+      mailDone: raw.prepare('DELETE FROM subscriber_mails WHERE seq = ?'),
+      mailRetry: raw.prepare('UPDATE subscriber_mails SET next_at = ? WHERE seq = ?'),
+      mailPending: raw.prepare('SELECT COUNT(*) AS n FROM subscriber_mails'),
+      setting: raw.prepare('SELECT value FROM settings WHERE name = ?'),
+      settingInit: raw.prepare('INSERT OR IGNORE INTO settings (name, value) VALUES (?, ?)'),
+      postmortem: raw.prepare('UPDATE incidents SET postmortem = ?, postmortem_at = ? WHERE id = ?'),
+      incidentsBetween: raw.prepare('SELECT * FROM incidents WHERE opened_at < ? AND (closed_at IS NULL OR closed_at >= ?) ORDER BY opened_at DESC, id DESC LIMIT ?'),
       subToken: raw.prepare('UPDATE subscribers SET token_hash = ?, token_at = ? WHERE id = ?'),
       subConfirm: raw.prepare('UPDATE subscribers SET confirmed_at = ? WHERE id = ? AND confirmed_at IS NULL'),
       subDelete: raw.prepare('DELETE FROM subscribers WHERE id = ?'),
-      subConfirmed: raw.prepare('SELECT * FROM subscribers WHERE confirmed_at IS NOT NULL ORDER BY created_at'),
       subAll: raw.prepare('SELECT * FROM subscribers WHERE id < ? ORDER BY id DESC LIMIT ?'),
       subCount: raw.prepare('SELECT COUNT(*) AS n, SUM(CASE WHEN confirmed_at IS NOT NULL THEN 1 ELSE 0 END) AS confirmed FROM subscribers'),
       subPrune: raw.prepare('DELETE FROM subscribers WHERE confirmed_at IS NULL AND created_at < ?'),
@@ -75,9 +93,11 @@ export class StatusStore {
   monitors() { return /** @type {any} */ (this.stmt.monitors.all()); }
   count() { return Number(this.stmt.count.get()?.n ?? 0); }
   /** @param {MonitorRow} m */
-  insert(m) { this.stmt.insert.run(/** @type {any} */ (StatusStore.#named({ ...m, kind: m.kind ?? 'http' }, ['id', 'name', 'description', 'kind', 'dns_type', 'url', 'method', 'expect_text', 'warn_days', 'grace_sec', 'ping_hash', 'interval_sec', 'timeout_ms', 'expect_status', 'fail_threshold', 'public', 'paused', 'origin', 'next_at', 'created_by', 'created_at', 'updated_at']))); }
+  insert(m) { this.stmt.insert.run(/** @type {any} */ (StatusStore.#named({ ...m, kind: m.kind ?? 'http' }, ['id', 'name', 'description', 'kind', 'dns_type', 'url', 'method', 'expect_text', 'warn_days', 'grace_sec', 'ping_hash', 'interval_sec', 'timeout_ms', 'expect_status', 'fail_threshold', 'public', 'paused', 'origin', 'next_at', 'created_by', 'created_at', 'updated_at', 'alert_route']))); }
   /** @param {MonitorRow} m */
-  update(m) { this.stmt.update.run(/** @type {any} */ (StatusStore.#named(m, ['id', 'name', 'description', 'dns_type', 'url', 'method', 'expect_text', 'warn_days', 'grace_sec', 'ping_hash', 'interval_sec', 'timeout_ms', 'expect_status', 'fail_threshold', 'public', 'paused', 'next_at', 'updated_at']))); }
+  update(m) { this.stmt.update.run(/** @type {any} */ (StatusStore.#named(m, ['id', 'name', 'description', 'dns_type', 'url', 'method', 'expect_text', 'warn_days', 'grace_sec', 'ping_hash', 'interval_sec', 'timeout_ms', 'expect_status', 'fail_threshold', 'public', 'paused', 'next_at', 'updated_at', 'alert_route']))); }
+  /** The certificate a `tls_expiring` alert was raised for. @param {string} id @param {string} fingerprint */
+  tlsAlerted(id, fingerprint) { this.stmt.tlsAlerted.run(fingerprint, id); }
   /** @param {string} id */
   delete(id) { this.stmt.delete.run(id); }
   /** @param {string} id @param {number} at */
@@ -96,7 +116,7 @@ export class StatusStore {
     this.raw.exec('BEGIN IMMEDIATE');
     try {
       this.stmt.insertCheck.run(monitor, at, r.ok ? 1 : 0, r.status, r.latencyMs, r.error);
-      this.stmt.result.run(failures, at, r.ok ? 1 : 0, r.status, r.latencyMs, r.error, monitor);
+      this.stmt.result.run(failures, at, r.ok ? 1 : 0, r.status, r.latencyMs, r.error, r.warning ?? null, r.certExpiresAt ?? null, monitor);
       this.raw.exec('COMMIT');
     } catch (err) {
       this.raw.exec('ROLLBACK');
@@ -107,9 +127,15 @@ export class StatusStore {
   /** Newest first. @param {string} monitor @param {number} before @param {number} limit @returns {CheckRow[]} */
   checks(monitor, before, limit) { return /** @type {any} */ (this.stmt.checks.all(monitor, before, limit)); }
 
-  /** @param {string} monitor @param {number} since */
-  window(monitor, since) {
-    const r = this.stmt.window.get(monitor, since);
+  /**
+   * Check counts since `since`, leaving out checks inside the given spans (maintenance).
+   * @param {string} monitor @param {number} since @param {[number, number][]} [skip]
+   */
+  window(monitor, since, skip = []) {
+    const r = skip.length
+      // Dynamic: one exclusion per merged span; prepared per call, never cached.
+      ? this.raw.prepare(`SELECT COUNT(*) AS total, SUM(ok) AS ok, AVG(CASE WHEN ok = 1 THEN latency_ms END) AS avg_ms FROM checks WHERE monitor = ? AND at >= ?${' AND NOT (at >= ? AND at < ?)'.repeat(skip.length)}`).get(monitor, since, ...skip.flat())
+      : this.stmt.window.get(monitor, since);
     const total = Number(r?.total ?? 0);
     return { total, ok: Number(r?.ok ?? 0), avgMs: r?.avg_ms === null || r?.avg_ms === undefined ? null : Math.round(Number(r.avg_ms)) };
   }
@@ -135,8 +161,10 @@ export class StatusStore {
   pruneIncidents(cutoff) { return Number(this.stmt.pruneIncidents.run(cutoff).changes); }
   /** @param {string} id @returns {import('../types.js').AlertRow|undefined} */
   alert(id) { return /** @type {any} */ (this.stmt.alert.get(id)); }
-  /** Newest alert of this type and key that is still inside the dedupe window. @param {string} type @param {string} key @param {number} since @returns {import('../types.js').AlertRow|undefined} */
-  alertRecent(type, key, since) { return /** @type {any} */ (this.stmt.alertRecent.get(type, key, since)); }
+  /** The unacknowledged alert of this type and key, if any. @param {string} type @param {string} key @returns {import('../types.js').AlertRow|undefined} */
+  alertOpenOf(type, key) { return /** @type {any} */ (this.stmt.alertOpenOf.get(type, key)); }
+  /** The newest alert of this type and key, acknowledged or not. @param {string} type @param {string} key @returns {import('../types.js').AlertRow|undefined} */
+  alertLatest(type, key) { return /** @type {any} */ (this.stmt.alertLatest.get(type, key)); }
   /** @param {{ id: string, type: string, key: string, severity: string, title: string, message: string, data: string, source: string, at: number }} a */
   alertInsert(a) { this.stmt.alertInsert.run(a.id, a.type, a.key, a.severity, a.title, a.message, a.data, a.source, a.at, a.at); }
   /** @param {string} id @param {number} at @param {string} message @param {string} data */
@@ -183,20 +211,63 @@ export class StatusStore {
   }
 
   /** @param {import('../types.js').MaintenanceRow} m */
-  maintInsert(m) { this.stmt.maintInsert.run(m.id, m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.created_by, m.created_at); }
+  maintInsert(m) { this.stmt.maintInsert.run(m.id, m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.created_by, m.created_at, m.recurrence ?? null, m.series ?? m.id, m.occurrence ?? 1, m.updated_at ?? m.created_at); }
+  /** @param {import('../types.js').MaintenanceRow} m */
+  maintUpdate(m) { this.stmt.maintUpdate.run(m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.recurrence ?? null, m.updated_at ?? null, m.id); }
+  /** Recurring windows that ended and have no next occurrence yet. @param {number} now @returns {MaintenanceRow[]} */
+  maintDue(now) { return /** @type {any} */ (this.stmt.maintDue.all(now)); }
+  /**
+   * Insert the next occurrence and link it from the window that ended, in one transaction; nothing
+   * when another caller linked it first. `next` null marks the series as over.
+   * @param {string} id @param {MaintenanceRow|null} next
+   */
+  maintRoll(id, next) {
+    this.raw.exec('BEGIN IMMEDIATE');
+    try {
+      const linked = Number(this.stmt.maintNext.run(next?.id ?? '-', id).changes) === 1;
+      if (linked && next) this.maintInsert(next);
+      this.raw.exec('COMMIT');
+      return linked;
+    } catch (err) {
+      this.raw.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  /** Windows overlapping [from, to). @param {number} from @param {number} to @returns {{ starts_at: number, ends_at: number, monitors: string|null }[]} */
+  maintOverlapping(from, to) { return /** @type {any} */ (this.stmt.maintOverlapping.all(from, to)); }
+  /**
+   * One page of windows, keyset paged. `current`: active now, by start; `upcoming`: not started, by
+   * start; `past`: ended, newest end first; no state: every window, newest start first.
+   * @param {{ state?: 'current'|'upcoming'|'past', now: number, after?: { at: number, id: string }, limit: number }} q
+   * @returns {MaintenanceRow[]}
+   */
+  maintPage(q) {
+    /** @type {string[]} */ const where = [];
+    /** @type {(string|number)[]} */ const args = [];
+    let col = 'starts_at';
+    let dir = 'DESC';
+    if (q.state === 'current') { where.push('starts_at <= ? AND ends_at > ?'); args.push(q.now, q.now); dir = 'ASC'; }
+    if (q.state === 'upcoming') { where.push('starts_at > ?'); args.push(q.now); dir = 'ASC'; }
+    if (q.state === 'past') { where.push('ends_at <= ?'); args.push(q.now); col = 'ends_at'; }
+    const cmp = dir === 'ASC' ? '>' : '<';
+    if (q.after) { where.push(`(${col} ${cmp} ? OR (${col} = ? AND id ${cmp} ?))`); args.push(q.after.at, q.after.at, q.after.id); }
+    // Dynamic WHERE: prepared per call, never cached.
+    return /** @type {any} */ (this.raw.prepare(`SELECT * FROM maintenance ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ${col} ${dir}, id ${dir} LIMIT ?`).all(...args, q.limit));
+  }
   /** @param {string} id @returns {import('../types.js').MaintenanceRow|undefined} */
   maint(id) { return /** @type {any} */ (this.stmt.maintGet.get(id)); }
   /** @param {string} id */
   maintDelete(id) { return Number(this.stmt.maintDelete.run(id).changes) === 1; }
   /** Windows that have not ended yet (active and upcoming). @param {number} now @returns {import('../types.js').MaintenanceRow[]} */
   maintCurrent(now) { return /** @type {any} */ (this.stmt.maintCurrent.all(now)); }
-  /** Windows that ended, newest first. @param {number} now @param {number} since @param {number} limit @returns {MaintenanceRow[]} */
-  maintPast(now, since, limit) { return /** @type {any} */ (this.stmt.maintPast.all(now, since, limit)); }
   /** Incidents of a monitor open at or after `since`. @param {string} monitor @param {number} since @returns {{ opened_at: number, closed_at: number|null }[]} */
   incidentsOverlapping(monitor, since) { return /** @type {any} */ (this.stmt.incidentsOverlapping.all(monitor, since)); }
   /** @param {string} monitor */
   resetFailures(monitor) { this.stmt.resetFailures.run(monitor); }
-  /** @param {number} since @param {number} limit @returns {import('../types.js').MaintenanceRow[]} */
+  /** @param {string} id @param {string|null} text @param {number|null} at */
+  setPostmortem(id, text, at) { this.stmt.postmortem.run(text, at, id); }
+  /** Incidents open at any time in [from, to), newest first. @param {number} from @param {number} to @param {number} limit @returns {IncidentRow[]} */
+  incidentsBetween(from, to, limit) { return /** @type {any} */ (this.stmt.incidentsBetween.all(to, from, limit)); }
   /** @param {number} cutoff */
   maintPrune(cutoff) { return Number(this.stmt.maintPrune.run(cutoff).changes); }
   /** @param {string} incident @param {number} at @param {string} status @param {string} message @param {string} by */
@@ -207,19 +278,44 @@ export class StatusStore {
   subscriberByEmail(email) { return /** @type {any} */ (this.stmt.subByEmail.get(email)); }
   /** @param {string} hash @returns {import('../types.js').SubscriberRow|undefined} */
   subscriberByToken(hash) { return /** @type {any} */ (this.stmt.subByToken.get(hash)); }
-  /** @param {string} id @param {string} email @param {string} hash @param {number} at */
-  subscriberInsert(id, email, hash, at) { this.stmt.subInsert.run(id, email, hash, randomBytes(24).toString('base64url'), at, at); }
-  /** @param {string} token @returns {import('../types.js').SubscriberRow|undefined} */
-  subscriberByUnsub(token) { return /** @type {any} */ (this.stmt.subByUnsub.get(token)); }
+  /** @param {string} id @param {string} email @param {string} hash @param {string} unsubHash @param {number} at */
+  subscriberInsert(id, email, hash, unsubHash, at) { this.stmt.subInsert.run(id, email, hash, unsubHash, at, at); }
+  /** @param {string} id @returns {import('../types.js').SubscriberRow|undefined} */
+  subscriber(id) { return /** @type {any} */ (this.stmt.subById.get(id)); }
+  /** A pre-v3 unsubscribe link, by the SHA-256 of its token. @param {string} hash @returns {import('../types.js').SubscriberRow|undefined} */
+  subscriberByUnsub(hash) { return /** @type {any} */ (this.stmt.subByUnsub.get(hash)); }
+  /** @param {string} id @param {string[]|null} monitors @param {'none'|'daily'|'weekly'} digest */
+  subscriberPrefs(id, monitors, digest) { this.stmt.subPrefs.run(monitors ? JSON.stringify(monitors) : null, digest, id); }
+  /** Confirmed subscribers of a digest kind whose last period ended before `before`. @param {'daily'|'weekly'} digest @param {number} before @param {number} limit @returns {import('../types.js').SubscriberRow[]} */
+  subscribersDigestDue(digest, before, limit) { return /** @type {any} */ (this.stmt.subDigestDue.all(digest, before, limit)); }
+  /** @param {string} id @param {number} at */
+  subscriberDigestAt(id, at) { this.stmt.subDigestAt.run(at, id); }
+
+  /**
+   * One mail per confirmed subscriber who wants immediate mails about this monitor; a repeat with the same key adds nothing.
+   * @param {string} key @param {string} monitor @param {string} payload @param {number} at @returns {number} mails queued
+   */
+  mailEnqueueIncident(key, monitor, payload, at) { return Number(this.stmt.mailEnqueueIncident.run({ key, monitor, payload, at }).changes); }
+  /** @param {string} subscriber @param {'incident'|'digest'} kind @param {string} payload @param {string} key @param {number} at */
+  mailEnqueue(subscriber, kind, payload, key, at) { return Number(this.stmt.mailEnqueue.run(subscriber, kind, payload, key, at, at).changes) === 1; }
+  /** Lease the next due mail until `leaseUntil`. @param {number} now @param {number} leaseUntil @returns {import('../types.js').SubscriberMailRow|undefined} */
+  mailClaim(now, leaseUntil) { return /** @type {any} */ (this.stmt.mailClaim.get(leaseUntil, now)); }
+  /** @param {number} seq */
+  mailDone(seq) { this.stmt.mailDone.run(seq); }
+  /** @param {number} seq @param {number} at */
+  mailRetry(seq, at) { this.stmt.mailRetry.run(at, seq); }
+  mailPending() { return Number(this.stmt.mailPending.get()?.n ?? 0); }
+
+  /** @param {string} name @returns {string|undefined} */
+  setting(name) { return /** @type {string|undefined} */ (this.stmt.setting.get(name)?.value); }
+  /** Store a value unless one exists; returns the stored one. @param {string} name @param {string} value */
+  settingInit(name, value) { this.stmt.settingInit.run(name, value); return /** @type {string} */ (this.setting(name)); }
   /** @param {string} id @param {string} hash @param {number} at */
   subscriberToken(id, hash, at) { this.stmt.subToken.run(hash, at, id); }
   /** @param {string} id @param {number} at */
   subscriberConfirm(id, at) { return Number(this.stmt.subConfirm.run(at, id).changes) === 1; }
   /** @param {string} id */
   subscriberDelete(id) { return Number(this.stmt.subDelete.run(id).changes) === 1; }
-  /** @returns {import('../types.js').SubscriberRow[]} */
-  subscribersConfirmed() { return /** @type {any} */ (this.stmt.subConfirmed.all()); }
-  /** @param {number} limit @returns {import('../types.js').SubscriberRow[]} */
   /** Newest first; ids sort by creation time, so the last id of a page is the next cursor. @param {number} limit @param {string} [before] */
   subscribers(limit, before = '~') { return /** @type {any} */ (this.stmt.subAll.all(before, limit)); }
   subscriberCounts() { const r = this.stmt.subCount.get(); return { total: Number(r?.n ?? 0), confirmed: Number(r?.confirmed ?? 0) }; }

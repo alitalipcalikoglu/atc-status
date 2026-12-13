@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 /**
  * Incident e-mails through atc-notify's `generic` template. Idempotent per incident and event, so
  * a repeated send never mails twice.
@@ -17,8 +16,9 @@ export class Notifier {
    * @param {'opened'|'closed'} event
    * @param {import('../types.js').IncidentRow} incident
    * @param {import('../types.js').MonitorRow} monitor
+   * @param {string[]} [to]  The monitor's own recipients; ALERT_EMAILS by default.
    */
-  async incident(event, incident, monitor) {
+  async incident(event, incident, monitor, to = this.target.to) {
     const opened = event === 'opened';
     const downFor = incident.closed_at ? Notifier.duration(incident.closed_at - incident.opened_at) : null;
     const res = await this.fetch(`${this.target.url}/v1/messages`, {
@@ -29,7 +29,7 @@ export class Notifier {
       body: JSON.stringify({
         channel: 'email',
         template: 'generic',
-        to: this.target.to,
+        to,
         data: {
           locale: 'en',
           appName: this.target.appName,
@@ -49,8 +49,8 @@ export class Notifier {
     }
   }
 
-  /** @param {import('../types.js').AlertRow} alert */
-  async alert(alert) {
+  /** @param {import('../types.js').AlertRow} alert @param {string[]} [to]  ALERT_EMAILS by default. */
+  async alert(alert, to = this.target.to) {
     const res = await this.fetch(`${this.target.url}/v1/messages`, {
       method: 'POST',
       headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${alert.id}` },
@@ -59,7 +59,7 @@ export class Notifier {
       body: JSON.stringify({
         channel: 'email',
         template: 'generic',
-        to: this.target.to,
+        to,
         data: {
           locale: 'en',
           appName: this.target.appName,
@@ -83,20 +83,51 @@ export class Notifier {
   }
 
   /**
-   * @param {'opened'|'closed'} event @param {import('../types.js').IncidentRow} incident @param {import('../types.js').MonitorRow} monitor
-   * @param {string} to @param {string} unsubscribeUrl @param {string} pageTitle
+   * @param {'opened'|'closed'} event @param {{ id: string, opened_at: number, closed_at: number|null }} incident @param {{ name: string }} monitor
+   * @param {string} to @param {{ unsubscribe: string, preferences: string }} links @param {string} pageTitle @param {string} idempotencyKey
    */
-  async subscriberIncident(event, incident, monitor, to, unsubscribeUrl, pageTitle) {
+  async subscriberIncident(event, incident, monitor, to, links, pageTitle, idempotencyKey) {
     const opened = event === 'opened';
-    // Idempotency-Key allows only A-Z a-z 0-9 . _ : - ; the address goes in as a hash.
-    await this.#generic(to, `atc-status:${incident.id}:${event}:${createHash('sha256').update(to).digest('hex').slice(0, 16)}`, {
+    await this.#generic(to, idempotencyKey, {
       subject: `${opened ? 'Outage' : 'Resolved'}: ${monitor.name}`.slice(0, 200),
       title: opened ? `${monitor.name} is having problems` : `${monitor.name} is working again`,
       paragraphs: [
-        opened ? `We noticed a problem with ${monitor.name} at ${new Date(incident.opened_at).toISOString().replace('T', ' ').slice(0, 16)} UTC and are looking into it.` : `${monitor.name} recovered at ${new Date(/** @type {number} */ (incident.closed_at)).toISOString().replace('T', ' ').slice(0, 16)} UTC.`,
-        `You get this because you subscribed to ${pageTitle}. Unsubscribe: ${unsubscribeUrl}`,
+        opened ? `We noticed a problem with ${monitor.name} at ${Notifier.utc(incident.opened_at)} UTC and are looking into it.` : `${monitor.name} recovered at ${Notifier.utc(/** @type {number} */ (incident.closed_at))} UTC.`,
+        ...Notifier.#footer(pageTitle, links),
       ],
     });
+  }
+
+  /**
+   * One summary per period for a digest subscriber.
+   * @param {string} to @param {'daily'|'weekly'} period
+   * @param {{ incidents: { monitor: string, openedAt: number, closedAt: number|null }[], maintenance: { title: string, startsAt: number, endsAt: number }[] }} content
+   * @param {{ unsubscribe: string, preferences: string }} links @param {string} pageTitle @param {string} idempotencyKey
+   */
+  async subscriberDigest(to, period, content, links, pageTitle, idempotencyKey) {
+    const lines = content.incidents.slice(0, 30).map((i) => `${i.monitor}: down at ${Notifier.utc(i.openedAt)} UTC, ${i.closedAt === null ? 'still ongoing' : `back after ${Notifier.duration(i.closedAt - i.openedAt)}`}.`);
+    const planned = content.maintenance.slice(0, 10).map((w) => `Planned maintenance "${w.title}": ${Notifier.utc(w.startsAt)} to ${Notifier.utc(w.endsAt)} UTC.`);
+    await this.#generic(to, idempotencyKey, {
+      subject: `${period === 'daily' ? 'Daily' : 'Weekly'} status summary: ${pageTitle}`.slice(0, 200),
+      title: `${period === 'daily' ? 'The last day' : 'The last week'} on ${pageTitle}`.slice(0, 200),
+      paragraphs: [
+        lines.length ? `${lines.length} incident(s):` : 'No incidents.',
+        ...lines,
+        ...(content.incidents.length > lines.length ? [`And ${content.incidents.length - lines.length} more on the status page.`] : []),
+        ...planned,
+        ...Notifier.#footer(pageTitle, links),
+      ].map((p) => p.slice(0, 1_900)),
+    });
+  }
+
+  /** @param {string} pageTitle @param {{ unsubscribe: string, preferences: string }} links */
+  static #footer(pageTitle, links) {
+    return [`You get this because you subscribed to ${pageTitle}. Choose services or a daily or weekly summary: ${links.preferences}`, `Unsubscribe: ${links.unsubscribe}`];
+  }
+
+  /** @param {number} t */
+  static utc(t) {
+    return new Date(t).toISOString().replace('T', ' ').slice(0, 16);
   }
 
   /** @param {string} to @param {string|null} idempotencyKey @param {Record<string, unknown>} data */
@@ -108,7 +139,7 @@ export class Notifier {
       signal: AbortSignal.timeout(this.target.timeoutMs),
       body: JSON.stringify({ channel: 'email', template: 'generic', to: [to], data: { locale: 'en', appName: this.target.appName, ...data } }),
     });
-    if (!res.ok) throw new Error(await Notifier.#reason(res));
+    if (!res.ok) throw Object.assign(new Error(await Notifier.#reason(res)), { status: res.status });
   }
 
   /** @param {Response} res */

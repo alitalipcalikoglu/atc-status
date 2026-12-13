@@ -6,10 +6,13 @@ import { StatusError } from './errors.js';
 
 /**
  * The platform's alert hub. Services publish `ops.*` events to atc-webhook-out; a seeded
- * subscription delivers them here, signed. Each event becomes an alert; a repeat of the same type
- * and key while the last one is unacknowledged and inside ALERT_DEDUPE_MIN only raises its counter,
- * after the window a new alert is raised and mailed again. Alerts are e-mailed to ALERT_EMAILS
- * through atc-notify and stay open until acknowledged.
+ * subscription delivers them here, signed. Each event becomes an alert. While an alert of the same
+ * type and key is unacknowledged, a repeat only raises its counter, however long it stays open (no
+ * second e-mail). After the acknowledgement the next repeat raises a new alert; it is e-mailed
+ * unless the previous alert of that type and key was raised less than ALERT_DEDUPE_MIN ago (a
+ * flapping source does not mail on every acknowledgement). Alerts are e-mailed to ALERT_EMAILS
+ * through atc-notify and stay open until acknowledged. The status service raises `tls_expiring`
+ * here too, and delivers it by the monitor's own routing.
  */
 export class AlertService {
   /** Known ops events: severity and a readable title. Anything else under `ops.` is a warning. */
@@ -21,6 +24,7 @@ export class AlertService {
     'ops.webhook.subscription_disabled': { severity: 'warning', title: 'A webhook subscription was disabled' },
     'ops.audit.denied_spike': { severity: 'warning', title: 'Many denied requests' },
     'ops.payments.outbox_dead': { severity: 'critical', title: 'Payment events could not be delivered' },
+    tls_expiring: { severity: 'warning', title: 'A TLS certificate expires soon' },
   });
 
   /**
@@ -60,9 +64,10 @@ export class AlertService {
 
   /**
    * @param {{ type: string, data: Record<string, any>, source: string }} a
+   * @param {{ notify?: boolean }} [o]  `notify: false`: record only, the caller delivers it.
    * @returns {Promise<{ outcome: 'alerted'|'repeated', id: string }>}
    */
-  async raise({ type, data, source }) {
+  async raise({ type, data, source }, { notify = true } = {}) {
     const known = /** @type {Record<string, { severity: 'warning'|'critical', title: string }>} */ (AlertService.KNOWN)[type];
     const severity = known?.severity ?? 'warning';
     const title = known?.title ?? type;
@@ -70,15 +75,18 @@ export class AlertService {
     const message = AlertService.describe(type, data);
     const payload = JSON.stringify(data).slice(0, 4_000);
     const now = this.now();
-    const recent = this.store.alertRecent(type, key, now - this.config.alertDedupeMin * 60_000);
-    if (recent && recent.acked_at === null) {
-      this.store.alertBump(recent.id, now, message, payload);
-      return { outcome: 'repeated', id: recent.id };
+    const open = this.store.alertOpenOf(type, key);
+    if (open) {
+      this.store.alertBump(open.id, now, message, payload);
+      return { outcome: 'repeated', id: open.id };
     }
+    const previous = this.store.alertLatest(type, key);
     const id = Ids.create('alr', now);
     this.store.alertInsert({ id, type, key, severity, title, message, data: payload, source, at: now });
     this.logger?.warn({ alert: id, type, key }, 'alert raised');
-    if (this.notifier) {
+    const quiet = notify && previous !== undefined && now - previous.first_at < this.config.alertDedupeMin * 60_000;
+    if (quiet) this.store.alertNotifyError(id, `not e-mailed: the previous ${type} alert for "${key}" was raised less than ALERT_DEDUPE_MIN ago`);
+    if (notify && !quiet && this.notifier) {
       try { await this.notifier.alert(/** @type {AlertRow} */ (this.store.alert(id))); } catch (err) {
         const m = err instanceof Error ? err.message : String(err);
         this.store.alertNotifyError(id, m);

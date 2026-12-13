@@ -5,7 +5,8 @@ Uptime monitoring: HTTP checks of URLs (the platform's `/health` and `/ready` in
 incidents, e-mail alerts through atc-notify and a public status page.
 
 ## Dependencies
-`atc-notify` (optional, incident alerts and subscriber confirmation mail), `atc-audit` (optional,
+`atc-notify` (optional, incident alerts, subscriber confirmation, incident and digest mail), per-monitor alert
+webhooks (optional, receivers on `ALERT_WEBHOOK_ALLOWED_HOSTS`, signed, one attempt), `atc-audit` (optional,
 audit events), `atc-webhook-out` (optional, `incident.*` events through a publish-role key,
 best effort from a bounded in-memory queue). DNS monitors resolve through `DNS_SERVERS` (the
 system's resolvers when empty). The monitored URLs are not
@@ -14,9 +15,14 @@ dependencies: an unreachable target is a failed check, never a failed service.
 ## Persistence
 SQLite at `DB_PATH` (`./data/status.db`; Docker `/data/status.db`), WAL. Tables: `monitors`,
 `checks` (kept `CHECK_RETENTION_DAYS`), `incidents` (closed ones kept `INCIDENT_RETENTION_DAYS`;
-a partial unique index allows one open incident per monitor), `alerts`, `maintenance`, `incident_updates`,
-`subscribers`. Migrations: 2 so far (v1 all tables, v2 the subscriber notification columns), by
-`user_version`, snapshot before upgrading, no down migrations.
+a partial unique index allows one open incident per monitor; optional post-mortem), `alerts`, `maintenance`
+(recurrence, series links), `incident_updates`, `subscribers` (preferences, digest state, SHA-256 of an
+unsubscribe token only), `subscriber_mails` (the subscriber mail queue), `settings` (the subscriber link
+key when `SUBSCRIBER_LINK_SECRET` is not set). Migrations: 3 so far (v1 all tables, v2 the subscriber
+notification columns, v3 recurring maintenance, TLS warning and alert routing columns, post-mortems,
+subscriber preferences and the mail queue; right after it the stored plaintext unsubscribe tokens are
+replaced by their SHA-256 in place, with `secure_delete`), by `user_version`, snapshot before upgrading, no
+down migrations.
 
 ## Health / readiness
 `/health` no I/O. `/ready` database ping cached 10 s; the body names the monitor count, checker
@@ -24,12 +30,14 @@ state and whether alerts are enabled. A failure answers `503 { status: 'unavaila
 is not ready' }` and logs the cause (never returned: the route needs no credentials).
 
 ## Graceful shutdown
-`SIGTERM`: no new checks, HTTP drains, running checks finish (each bounded by its timeout, at most
-60 s) and the subscriber fan-out stops after the mail in progress (`NOTIFY_TIMEOUT_MS`),
+`SIGTERM`: no new checks, the subscriber mail queue and the digest worker claim nothing more, HTTP
+drains, running checks finish (each bounded by its timeout, at most 60 s) with the alert they deliver
+(e-mail and monitor webhook side by side, the longer of `NOTIFY_TIMEOUT_MS` and `ALERT_WEBHOOK_TIMEOUT_MS`)
+while the subscriber mails in flight end (`NOTIFY_TIMEOUT_MS`; queued rows stay for the next start),
 `publisher.close(publisherCloseMs)` drains the webhook-out events for at most one delivery timeout,
 `audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is spent) → `audit.close()` (one last request per pending batch, no backoff; what still fails is lost and logged once), database closes. The force-exit budget is derived, not fixed: `Config.forceExitMs` = 60 000 (the
-longest monitor timeout the schema allows) + `NOTIFY_TIMEOUT_MS` (10 000, also the bound when alerts are
-off) + `WEBHOOK_OUT_TIMEOUT_MS` (5 000, also the bound when events are off) + `AUDIT_DRAIN_MS` (5 000) +
+longest monitor timeout the schema allows) + max(`NOTIFY_TIMEOUT_MS` (10 000, also the bound when alerts are
+off), `ALERT_WEBHOOK_TIMEOUT_MS` (5 000, also the bound when webhooks are off)) + `WEBHOOK_OUT_TIMEOUT_MS` (5 000, also the bound when events are off) + `AUDIT_DRAIN_MS` (5 000) +
 5 000 margin = 85 000 ms by default; PM2 `kill_timeout` is 90 s and must stay above it
 (`test/shutdown.test.js` checks the default and that the schema maximum and the budget agree). An
 unhandled rejection runs the same steps and exits 1.
@@ -40,11 +48,18 @@ than the interval), response bodies are drained and discarded (bounded by the ti
 per key, `BODY_LIMIT` 16 KiB.
 
 ## Timeouts
-Per monitor `timeoutMs` for DNS, connect and response together. Alerts `NOTIFY_TIMEOUT_MS` 10 s.
+Per monitor `timeoutMs` for DNS, connect and response together. Alerts `NOTIFY_TIMEOUT_MS` 10 s; alert
+webhooks `ALERT_WEBHOOK_TIMEOUT_MS` 5 s.
 
 ## Retry policy
 None inside a check: a failed check counts, the next one runs at the next interval. A failed alert
-is recorded on the incident (`notifyError`), not retried.
+(e-mail or webhook) is recorded on the incident (`notifyError`), not retried. Subscriber mails are
+retried from the queue after 1, 5, 15 and 60 minutes (five attempts; a 4xx other than 429 is dropped).
+
+## Background work
+Check loop (`TICK_MS`), retention (hourly), recurring maintenance (every minute: the next occurrence of
+an ended window), subscriber mail queue (polled every 5 s and on enqueue, 4 at once), digest worker (every
+minute, queues daily/weekly digests at `DIGEST_HOUR_UTC`).
 
 ## Idempotency
 One open incident per monitor (enforced by the database). Alerts carry
@@ -58,14 +73,16 @@ backup time closes at the next passing check.
 
 ## Metrics
 `status_monitor_up{monitor}`, `status_check_latency_ms{monitor}`, `status_incident_open{monitor}`,
-`status_process_uptime_seconds`.
+`status_subscriber_mail_pending`, `status_subscriber_mail_total{result}`, `status_process_uptime_seconds`.
 
 ## Logging / tracing
 Fastify request logs with request id and trace context, `authorization` redacted; incidents
 opening and closing are logged.
 
 ## Security model
-Bearer keys with `read`/`admin`. Monitors created through the API pass the SSRF guard (https,
+Bearer keys with the platform roles. Subscriber links carry an HMAC of the subscriber id
+(`SUBSCRIBER_LINK_SECRET`, else a key in the database); no token is stored. Per-monitor alert webhooks
+are https, allowlisted, public addresses by default, pinned, signed v2. Monitors created through the API pass the SSRF guard (https,
 public addresses, optional host allowlist; the resolved address is pinned; no redirects).
 Monitors from `MONITOR_SEEDS` are operator configuration and may be private. The public page and
 JSON show public monitors by name only: no URLs, no error texts; the HTML has no scripts and a

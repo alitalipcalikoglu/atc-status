@@ -88,3 +88,23 @@ test('hook: the webhook-out endpoint is rate limited, so a flood of bad signatur
   for (let i = 0; i < 301; i++) last = (await app.inject({ method: 'POST', url: '/v1/hooks/webhook-out', payload: '{}', headers: { 'content-type': 'application/json', 'x-webhook-signature': 't=1,v1=bad' } })).statusCode;
   assert.equal(last, 429);
 });
+
+test('alert dedupe: an unacknowledged alert absorbs repeats however long it stays open; after the ack a new one is mailed unless the last was inside ALERT_DEDUPE_MIN', async () => {
+  const clock = manualClock();
+  /** @type {string[]} */ const mails = [];
+  const notifier = { incident: async () => {}, alert: async (/** @type {any} */ a) => { mails.push(a.id); } };
+  const t = testService({ ALERT_HOOK_SECRET: SECRET, ALERT_DEDUPE_MIN: '15' }, { now: clock.now, notifier });
+  const raise = () => t.alerts.raise({ type: 'ops.backup.stale', data: { source: 'atc-auth' }, source: 'atc-backup' });
+  const first = await raise();
+  for (let i = 0; i < 5; i++) { clock.advance(60 * 60_000); assert.equal((await raise()).outcome, 'repeated'); }
+  assert.deepEqual([mails.length, t.store.alert(first.id)?.count], [1, 6], 'five hours open: counted, never mailed again (the old window re-mailed every 15 min)');
+  t.alerts.ack(first.id, 'ops');
+  clock.advance(60_000);
+  const second = await raise();
+  assert.deepEqual([second.outcome, mails.length], ['alerted', 2], 'the first alert was raised hours ago: the new one is mailed');
+  t.alerts.ack(second.id, 'ops');
+  clock.advance(60_000);
+  const third = await raise();
+  assert.deepEqual([third.outcome, mails.length], ['alerted', 2], 'flapping right after an ack: raised, but not mailed');
+  assert.match(String(t.store.alert(third.id)?.notify_error), /not e-mailed/);
+});

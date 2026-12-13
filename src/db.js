@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Database as CoreDatabase } from '@atc-web/atc-service-core/db';
 
 /** SQLite connection with schema migrations applied on open. */
@@ -126,5 +127,87 @@ export class Database extends CoreDatabase {
     ALTER TABLE subscribers ADD COLUMN token_at INTEGER;
     UPDATE subscribers SET token_at = created_at;
     `,
+    `
+    -- Maintenance: edits and recurring windows. A recurring window carries its rule; when it ends the
+    -- next occurrence is created and linked through next_id ('-' once the series is over).
+    ALTER TABLE maintenance ADD COLUMN recurrence TEXT;
+    ALTER TABLE maintenance ADD COLUMN series TEXT;
+    ALTER TABLE maintenance ADD COLUMN occurrence INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE maintenance ADD COLUMN next_id TEXT;
+    ALTER TABLE maintenance ADD COLUMN updated_at INTEGER;
+    UPDATE maintenance SET series = id, updated_at = created_at;
+    CREATE INDEX maintenance_starts ON maintenance (starts_at, id);
+    CREATE INDEX maintenance_roll ON maintenance (ends_at) WHERE recurrence IS NOT NULL AND next_id IS NULL;
+
+    -- Monitors: the TLS expiry warning of the last check, the certificate alerted about (once per
+    -- certificate), and the monitor's own alert routing (JSON; NULL = the global recipients).
+    ALTER TABLE monitors ADD COLUMN warning TEXT;
+    ALTER TABLE monitors ADD COLUMN cert_expires_at INTEGER;
+    ALTER TABLE monitors ADD COLUMN tls_alerted TEXT;
+    ALTER TABLE monitors ADD COLUMN alert_route TEXT;
+
+    -- Incidents: a post-mortem, shown on the public page once the incident is resolved.
+    ALTER TABLE incidents ADD COLUMN postmortem TEXT;
+    ALTER TABLE incidents ADD COLUMN postmortem_at INTEGER;
+    CREATE INDEX incidents_closed ON incidents (closed_at);
+
+    -- Subscribers: the unsubscribe token is no longer stored. New links carry an HMAC of the
+    -- subscriber id; links mailed before this version keep working through the SHA-256 of their
+    -- token, which Database#hashLegacyTokens writes over the plaintext right after this migration.
+    ALTER TABLE subscribers RENAME COLUMN unsub_token TO unsub_hash;
+    ALTER TABLE subscribers ADD COLUMN monitors TEXT;
+    ALTER TABLE subscribers ADD COLUMN digest TEXT NOT NULL DEFAULT 'none' CHECK (digest IN ('none', 'daily', 'weekly'));
+    ALTER TABLE subscribers ADD COLUMN digest_at INTEGER;
+    CREATE INDEX subscribers_digest ON subscribers (digest, confirmed_at);
+
+    -- Subscriber mails waiting to be sent, apart from the checks. Rows survive a restart; a claimed row
+    -- is leased (next_at moves forward) and sent again after the lease if the process died meanwhile.
+    CREATE TABLE subscriber_mails (
+      seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+      subscriber  TEXT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
+      kind        TEXT NOT NULL CHECK (kind IN ('incident', 'digest')),
+      payload     TEXT NOT NULL,
+      idem_key    TEXT NOT NULL UNIQUE,
+      attempts    INTEGER NOT NULL DEFAULT 0,
+      next_at     INTEGER NOT NULL,
+      created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX subscriber_mails_due ON subscriber_mails (next_at);
+
+    -- Service-owned values (the subscriber link key when SUBSCRIBER_LINK_SECRET is not set).
+    CREATE TABLE settings (
+      name   TEXT PRIMARY KEY,
+      value  TEXT NOT NULL
+    );
+    `,
   ];
+
+  /** @param {string} path @param {{ backupDir?: string, keepBackups?: number }} [opts] */
+  constructor(path, opts) {
+    super(path, opts);
+    this.hashLegacyTokens();
+  }
+
+  /**
+   * Replace unsubscribe tokens stored in plaintext (before schema v3) with their SHA-256, in place,
+   * so links already mailed keep working while the database no longer holds a usable token.
+   * Idempotent: a hash is 64 hex characters, a plaintext token 32 base64url ones.
+   * @returns {number} rows converted
+   */
+  hashLegacyTokens() {
+    const rows = /** @type {{ id: string, unsub_hash: string }[]} */ (/** @type {unknown} */ (this.raw.prepare('SELECT id, unsub_hash FROM subscribers WHERE length(unsub_hash) <> 64').all()));
+    if (!rows.length) return 0;
+    // Overwrite the freed cell contents too, so the plaintext does not linger in the file's free space.
+    this.raw.exec('PRAGMA secure_delete = ON');
+    const update = this.raw.prepare('UPDATE subscribers SET unsub_hash = ? WHERE id = ?');
+    this.raw.exec('BEGIN IMMEDIATE');
+    try {
+      for (const r of rows) update.run(createHash('sha256').update(r.unsub_hash).digest('hex'), r.id);
+      this.raw.exec('COMMIT');
+    } catch (err) {
+      this.raw.exec('ROLLBACK');
+      throw err;
+    }
+    return rows.length;
+  }
 }

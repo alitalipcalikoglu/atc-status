@@ -7,6 +7,10 @@ import { Database } from './db.js';
 import { OutboundHeartbeat } from './net/outbound-heartbeat.js';
 import { AlertService } from './domain/alert-service.js';
 import { StatusService } from './domain/status-service.js';
+import { DigestWorker } from './domain/digest-worker.js';
+import { SubscriberLinks } from './domain/subscriber-links.js';
+import { SubscriberMailer } from './domain/subscriber-mailer.js';
+import { MonitorAlerts } from './net/monitor-alerts.js';
 import { StatusApi } from './http/status-api.js';
 import { Checker } from './net/checker.js';
 import { Notifier } from './net/notifier.js';
@@ -16,6 +20,8 @@ import { EventPublisher } from './events/event-publisher.js';
 /** Composition root: wires configuration, storage, checker and HTTP, runs the check loop, owns the lifecycle. */
 export class Application {
   static MAINTAIN_MS = 3_600_000;
+  /** How often ended recurring maintenance windows get their next occurrence. */
+  static ROLL_MS = 60_000;
 
   /** @param {Config} config */
   constructor(config) {
@@ -25,13 +31,21 @@ export class Application {
     this.publisher = new EventPublisher({ source: 'atc-status', target: config.webhookOut });
     this.db = new Database(config.dbPath, { backupDir: config.dbBackupDir });
     this.store = new StatusStore(this.db);
+    const notifier = config.notify ? new Notifier(config.notify) : null;
+    const links = SubscriberLinks.from(config, this.store);
+    this.alerts = new AlertService({ config, store: this.store, notifier });
+    this.mailer = new SubscriberMailer({ store: this.store, notifier, links, config });
     this.service = new StatusService({
       config, store: this.store,
-      checker: new Checker({ guard: new NetGuard(config.target), dnsServers: [...config.dnsServers] }),
-      notifier: config.notify ? new Notifier(config.notify) : null,
+      checker: new Checker({ guard: new NetGuard(config.target), dnsServers: [...config.dnsServers], tlsWarnDays: config.tlsWarnDays }),
+      notifier,
       publisher: this.publisher,
+      alerts: this.alerts,
+      monitorAlerts: new MonitorAlerts({ notifier, webhook: config.alertWebhook }),
+      mailer: this.mailer,
+      links,
     });
-    this.alerts = new AlertService({ config, store: this.store, notifier: config.notify ? new Notifier(config.notify) : null });
+    this.digests = new DigestWorker({ store: this.store, mailer: this.mailer, hourUtc: config.digestHourUtc });
     this.heartbeat = config.heartbeat ? new OutboundHeartbeat(config.heartbeat) : null;
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
@@ -56,11 +70,20 @@ export class Application {
 
   async start() {
     const { config } = this;
-    const app = await new StatusApi({ config, audit: this.audit, publisher: this.publisher, heartbeat: this.heartbeat ?? undefined, service: this.service, alerts: this.alerts, db: this.db, version: this.version }).build();
+    const app = await new StatusApi({ config, audit: this.audit, publisher: this.publisher, heartbeat: this.heartbeat ?? undefined, service: this.service, alerts: this.alerts, db: this.db, version: this.version, mailer: this.mailer }).build();
     this.app = app;
     this.service.logger = app.log;
     this.alerts.logger = app.log;
+    this.mailer.logger = app.log;
+    this.digests.logger = app.log;
     this.service.seed();
+    const roll = () => {
+      try {
+        const n = this.service.rollMaintenance();
+        if (n) app.log.info({ created: n }, 'recurring maintenance windows scheduled');
+      } catch (err) { app.log.error({ err }, 'recurring maintenance failed'); }
+    };
+    roll();
     const maintain = () => {
       try {
         const r = this.service.maintain();
@@ -73,9 +96,10 @@ export class Application {
       forceExitMs: config.forceExitMs,
       log: app.log,
       steps: [
-        () => { for (const t of this.timers) clearInterval(t); this.heartbeat?.stop(); this.service.stopping.abort(); },
+        () => { for (const t of this.timers) clearInterval(t); this.heartbeat?.stop(); this.digests.stop(); this.mailer.stop(); this.service.stopping.abort(); },
         () => this.app?.close(),
-        () => this.service.idle(),
+        // Workers: the running checks (and the alert each may be delivering) and the subscriber mails in flight end side by side.
+        () => Promise.all([this.service.idle(), this.mailer.idle()]),
         () => this.publisher.close(config.publisherCloseMs),
         async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost'); },
         () => this.audit.close(),
@@ -90,8 +114,12 @@ export class Application {
     await app.listen({ port: config.port, host: config.host });
     app.log.info({ tls: config.tls !== null, monitors: this.store.count(), notify: config.notify !== null }, config.tls ? 'serving HTTPS' : 'serving plain HTTP, terminate TLS at a reverse proxy');
     if (process.send) process.send('ready'); // PM2 wait_ready
-    this.timers.push(setInterval(() => { this.service.runDue(); }, config.limits.tickMs), setInterval(maintain, Application.MAINTAIN_MS));
+    this.timers.push(setInterval(() => { this.service.runDue(); }, config.limits.tickMs), setInterval(maintain, Application.MAINTAIN_MS), setInterval(roll, Application.ROLL_MS));
     for (const t of this.timers) t.unref();
     this.heartbeat?.start();
+    if (this.service.subscriptionsEnabled) {
+      this.mailer.start();
+      this.digests.start();
+    }
   }
 }

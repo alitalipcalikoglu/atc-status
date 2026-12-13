@@ -42,7 +42,7 @@ test('tcp check: connects to host and port from the target; refused and filtered
   assert.match(String((await api.check(row({ kind: 'tcp', origin: 'api', url: `https://127.0.0.1:${port}` }))).error), /non-public/, 'the SSRF guard applies to API monitors');
 });
 
-test('tls check: valid certificate passes, one expiring inside warnDays fails, an untrusted one fails', async (t) => {
+test('tls check: valid certificate passes, one expiring inside warnDays passes with a warning (TLS_WARN_DAYS by default), an untrusted one fails', async (t) => {
   const cert = join(dir, 'cert.pem');
   const key = join(dir, 'key.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '30', '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
@@ -52,7 +52,15 @@ test('tls check: valid certificate passes, one expiring inside warnDays fails, a
   const url = `https://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`;
   const trustedCa = new Checker({ guard: trusted, tlsOptions: { ca: readFileSync(cert) } });
   assert.deepEqual(await trustedCa.check(row({ kind: 'tls', url, warn_days: 14 })).then((r) => [r.ok, r.error]), [true, null]);
-  assert.match(String((await trustedCa.check(row({ kind: 'tls', url, warn_days: 60 }))).error), /certificate expires in 2[89] days/);
+  const soon = await trustedCa.check(row({ kind: 'tls', url, warn_days: 60 }));
+  assert.deepEqual([soon.ok, soon.error], [true, null], 'expiring soon is not a failure');
+  assert.match(String(soon.warning), /certificate expires in 2[89] days/);
+  assert.match(String(soon.certFingerprint), /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+  assert.ok(Math.abs(Number(soon.certExpiresAt) - (Date.now() + 30 * 86_400_000)) < 2 * 86_400_000);
+  const byEnv = await new Checker({ guard: trusted, tlsOptions: { ca: readFileSync(cert) }, tlsWarnDays: 60 }).check(row({ kind: 'tls', url, warn_days: null }));
+  assert.match(String(byEnv.warning), /certificate expires in/, 'a monitor without warnDays uses TLS_WARN_DAYS');
+  const later = await new Checker({ guard: trusted, tlsOptions: { ca: readFileSync(cert) }, now: () => Date.now() + 31 * 86_400_000 }).check(row({ kind: 'tls', url, warn_days: 14 }));
+  assert.equal(later.ok, false, 'an expired certificate fails');
   const strict = await new Checker({ guard: trusted }).check(row({ kind: 'tls', url, warn_days: 14 }));
   assert.equal(strict.ok, false);
   assert.match(String(strict.error), /certificate rejected|handshake failed/);
@@ -97,7 +105,7 @@ test('heartbeat: never pinged is judged from creation; validation keeps the kind
   assert.throws(() => service.put('h', { kind: 'http', url: 'https://x.example/', warnDays: 5 }, 'x'), code('INVALID_ARGUMENT'));
   assert.throws(() => service.put('h', { url: 'https://x.example/', method: 'HEAD', expectText: 'a' }, 'x'), code('INVALID_ARGUMENT'));
   const tls = service.put('c', { kind: 'tls', url: 'https://x.example:443' }, 'x');
-  assert.deepEqual([tls.monitor.kind, tls.monitor.warn_days, tls.monitor.expect_text], ['tls', 14, null]);
+  assert.deepEqual([tls.monitor.kind, tls.monitor.warn_days, tls.monitor.expect_text], ['tls', null, null], 'no warnDays: TLS_WARN_DAYS applies');
 });
 
 test('API: heartbeat pings need no key, the path token is the credential; the create response shows it once', async (t) => {

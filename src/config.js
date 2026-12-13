@@ -38,6 +38,10 @@ export class Config {
     this.limits = Object.freeze({ ...v.limits });
     this.page = Object.freeze({ ...v.page });
     this.dnsServers = Object.freeze([...v.dnsServers]);
+    this.tlsWarnDays = v.tlsWarnDays;
+    this.alertWebhook = v.alertWebhook ? Object.freeze({ ...v.alertWebhook, allowedHosts: Object.freeze([...v.alertWebhook.allowedHosts]) }) : null;
+    this.digestHourUtc = v.digestHourUtc;
+    this.subscriberLinkSecret = v.subscriberLinkSecret;
     Object.freeze(this);
   }
 
@@ -49,17 +53,24 @@ export class Config {
   static SHUTDOWN_MARGIN_MS = 5_000;
   /** How long the event publisher may keep delivering at shutdown when no webhook-out target sets its own timeout. */
   static PUBLISHER_CLOSE_MS = 5_000;
+  /** Default per-monitor alert webhook timeout; also its share of the budget when webhooks are off. */
+  static DEFAULT_ALERT_WEBHOOK_TIMEOUT_MS = 5_000;
 
   /** Bound on the event publisher's drain at shutdown: one delivery timeout. */
   get publisherCloseMs() { return this.webhookOut?.timeoutMs ?? Config.PUBLISHER_CLOSE_MS; }
 
   /**
-   * Force-exit budget of a graceful shutdown: the longest running check, the alert mail it may be
-   * sending (`NOTIFY_TIMEOUT_MS`; the subscriber fan-out stops after the current one once `stopping`
-   * fires), the event publisher's drain, the audit drain budget and a margin for the close calls.
-   * PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
+   * Force-exit budget of a graceful shutdown: the longest running check, then the alert it may be
+   * delivering (the e-mail, bounded by `NOTIFY_TIMEOUT_MS`, and the monitor's webhook, bounded by
+   * `ALERT_WEBHOOK_TIMEOUT_MS`, go out at the same time, so the longer of the two counts), the event
+   * publisher's drain, the audit drain budget and a margin for the close calls. The subscriber mail
+   * queue stops claiming at once and its mails in flight (`NOTIFY_TIMEOUT_MS`) end while the checks
+   * do; the digest worker only writes rows. PM2's `kill_timeout` in `ecosystem.config.cjs` must exceed it.
    */
-  get forceExitMs() { return Config.CHECK_TIMEOUT_MAX_MS + (this.notify?.timeoutMs ?? Config.DEFAULT_NOTIFY_TIMEOUT_MS) + this.publisherCloseMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
+  get forceExitMs() {
+    const alert = Math.max(this.notify?.timeoutMs ?? Config.DEFAULT_NOTIFY_TIMEOUT_MS, this.alertWebhook?.timeoutMs ?? Config.DEFAULT_ALERT_WEBHOOK_TIMEOUT_MS);
+    return Config.CHECK_TIMEOUT_MAX_MS + alert + this.publisherCloseMs + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS;
+  }
 
   /**
    * Where the public status page is reachable; links in subscriber mails point here. https only; http needs
@@ -93,7 +104,7 @@ export class Config {
       target: parseTarget(r),
       seeds: Config.#parseSeeds(r.optional('MONITOR_SEEDS')),
       notify: Config.#parseNotify(r),
-      alertHookSecret: Config.#parseHookSecret(r.optional('ALERT_HOOK_SECRET')),
+      alertHookSecret: Config.#parseSecret(r.optional('ALERT_HOOK_SECRET'), 'ALERT_HOOK_SECRET'),
       heartbeat: Config.#parseHeartbeat(r),
       alertDedupeMin: r.integer('ALERT_DEDUPE_MIN', 15, { min: 1, max: 1_440 }),
       limits: {
@@ -111,7 +122,40 @@ export class Config {
         maxSubscribers: r.integer('MAX_SUBSCRIBERS', 2_000, { min: 0, max: 100_000 }),
       },
       dnsServers: r.list('DNS_SERVERS'),
+      tlsWarnDays: r.integer('TLS_WARN_DAYS', 14, { min: 1, max: 365 }),
+      alertWebhook: Config.#parseAlertWebhook(r),
+      digestHourUtc: r.integer('DIGEST_HOUR_UTC', 8, { min: 0, max: 23 }),
+      subscriberLinkSecret: Config.#parseSecret(r.optional('SUBSCRIBER_LINK_SECRET'), 'SUBSCRIBER_LINK_SECRET'),
     });
+  }
+
+  /**
+   * Per-monitor alert webhooks: `ALERT_WEBHOOK_SECRET` signs every delivery and turns the feature on;
+   * `ALERT_WEBHOOK_ALLOWED_HOSTS` (required with it) lists the receiver hosts a monitor may name.
+   * Receivers are https (http with `ALLOW_INSECURE_URLS=true`) on public addresses unless
+   * `ALERT_WEBHOOK_ALLOW_PRIVATE=true`.
+   * @param {EnvReader} r
+   * @returns {import('./types.js').AlertWebhook|null}
+   */
+  static #parseAlertWebhook(r) {
+    const secret = Config.#parseSecret(r.optional('ALERT_WEBHOOK_SECRET'), 'ALERT_WEBHOOK_SECRET');
+    const allowedHosts = r.list('ALERT_WEBHOOK_ALLOWED_HOSTS').map((h) => h.toLowerCase());
+    const allowPrivate = r.boolean('ALERT_WEBHOOK_ALLOW_PRIVATE', false);
+    const timeoutMs = r.integer('ALERT_WEBHOOK_TIMEOUT_MS', Config.DEFAULT_ALERT_WEBHOOK_TIMEOUT_MS, { min: 500, max: 30_000 });
+    if (!secret) {
+      if (allowedHosts.length || allowPrivate) throw new ConfigError('ALERT_WEBHOOK_ALLOWED_HOSTS and ALERT_WEBHOOK_ALLOW_PRIVATE need ALERT_WEBHOOK_SECRET');
+      return null;
+    }
+    if (!allowedHosts.length) throw new ConfigError('ALERT_WEBHOOK_ALLOWED_HOSTS is required with ALERT_WEBHOOK_SECRET (the hosts a monitor may send alerts to)');
+    for (const h of allowedHosts) if (!/^[a-z0-9.-]{1,253}$|^[0-9a-f:]{2,39}$/.test(h)) throw new ConfigError(`ALERT_WEBHOOK_ALLOWED_HOSTS entry "${h}" is not a host name`);
+    return { secret, allowedHosts, allowPrivate, allowHttp: r.boolean('ALLOW_INSECURE_URLS', false), timeoutMs };
+  }
+
+  /** An optional secret of at least MIN_SECRET_LENGTH characters. @param {string} raw @param {string} name */
+  static #parseSecret(raw, name) {
+    if (!raw) return null;
+    if (raw.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`${name} must be at least ${Config.MIN_SECRET_LENGTH} characters`);
+    return raw;
   }
 
   /**
@@ -155,13 +199,6 @@ export class Config {
     if (to.length > 10) throw new ConfigError('ALERT_EMAILS may list at most 10 addresses (atc-notify limit per message); use a distribution list');
     for (const e of to) if (!Config.EMAIL_PATTERN.test(e)) throw new ConfigError(`ALERT_EMAILS entry "${e}" is not an e-mail address`);
     return { url, apiKey, to, appName: r.optional('ALERT_APP_NAME') || 'atc-web', timeoutMs: r.integer('NOTIFY_TIMEOUT_MS', 10_000, { min: 500 }) };
-  }
-
-  /** @param {string} raw */
-  static #parseHookSecret(raw) {
-    if (!raw) return null;
-    if (raw.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`ALERT_HOOK_SECRET must be at least ${Config.MIN_SECRET_LENGTH} characters`);
-    return raw;
   }
 
   /** `id:secret:role`, role `read` or `admin`. @param {string} raw @returns {ApiKey[]} */

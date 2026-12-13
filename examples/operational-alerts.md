@@ -16,7 +16,7 @@ Delivery: `POST /v1/hooks/webhook-out` with the raw JSON body and `X-Webhook-Sig
 
 Outcomes:
 - `alerted`: a new alert; if `NOTIFY_URL` is set an e-mail goes to `ALERT_EMAILS` (`CRITICAL` or `WARNING` prefix).
-- `repeated`: same type and key already open inside `ALERT_DEDUPE_MIN` minutes; only `count` and `lastAt` grow.
+- `repeated`: an alert of the same type and key is still unacknowledged; only `count` and `lastAt` grow, however long it stays open (no second e-mail). After the acknowledgement the next one is a new alert, e-mailed unless the previous one was raised less than `ALERT_DEDUPE_MIN` minutes ago (then `notifyError` says why it was not mailed).
 - `ignored`: the event type does not start with `ops.`.
 
 Known severities: `ops.backup.failed`, `ops.backup.stale`, `ops.payments.outbox_dead` critical; `ops.queue.dead_letter`, `ops.scheduler.job_failed`, `ops.webhook.subscription_disabled`, `ops.audit.denied_spike` warning; other `ops.*` info.

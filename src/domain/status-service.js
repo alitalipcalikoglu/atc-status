@@ -1,6 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { StatusError } from './errors.js';
+import { MaintenanceCalendar } from './maintenance-calendar.js';
+import { SubscriberLinks } from './subscriber-links.js';
+import { MonitorAlerts } from '../net/monitor-alerts.js';
 
 /** @typedef {import('../types.js').MonitorRow} MonitorRow */
 /** @typedef {import('../types.js').IncidentRow} IncidentRow */
@@ -9,17 +12,22 @@ import { StatusError } from './errors.js';
 /**
  * Monitor rules: due checks run with bounded concurrency; `failThreshold` failed checks in a row
  * open an incident (one per monitor at most); the first successful check closes it. Opening and
- * closing an incident e-mails ALERT_EMAILS through atc-notify when it is configured.
+ * closing an incident alerts by the monitor's routing (its own recipients or ALERT_EMAILS, its
+ * webhook) and queues the subscriber mails, which are sent apart from the checks.
  */
 export class StatusService {
   static ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
-  static DEFAULTS = Object.freeze({ warnDays: 14, graceSec: 60, description: '', method: 'GET', intervalSec: 60, timeoutMs: 5_000, expectStatus: [200], failThreshold: 2, public: false, paused: false });
+  static DEFAULTS = Object.freeze({ graceSec: 60, description: '', method: 'GET', intervalSec: 60, timeoutMs: 5_000, expectStatus: [200], failThreshold: 2, public: false, paused: false });
   static DAY = 86_400_000;
   /** One confirmation mail per address per this long; unconfirmed sign-ups live this long times 12. */
   static CONFIRM_RESEND_MS = 10 * 60_000;
   static HOSTNAME = /^(?=.{1,253}$)([a-z0-9_]([a-z0-9-_]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$/i;
   static DNS_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS'];
   static UPDATE_STATUSES = ['investigating', 'identified', 'monitoring', 'resolved'];
+  static EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/;
+  /** Characters kept in a post-mortem: printable text, tabs and line breaks. */
+  static CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+  static FEED_CACHE_MS = 60_000;
 
   /**
    * @param {object} deps
@@ -28,27 +36,38 @@ export class StatusService {
    * @param {import('../net/checker.js').Checker} deps.checker
    * @param {import('../net/notifier.js').Notifier|null} [deps.notifier]
    * @param {{ publish: (type: string, data?: unknown) => boolean }} [deps.publisher]
+   * @param {import('./alert-service.js').AlertService|null} [deps.alerts]  Records `tls_expiring` alerts.
+   * @param {MonitorAlerts} [deps.monitorAlerts]  Per-monitor alert delivery; e-mail to ALERT_EMAILS only when omitted.
+   * @param {import('./subscriber-mailer.js').SubscriberMailer|null} [deps.mailer]  The subscriber mail queue.
+   * @param {SubscriberLinks} [deps.links]  Subscriber link tokens.
    * @param {() => number} [deps.now]
    * @param {import('../types.js').Logger} [deps.logger]
    */
-  constructor({ config, store, checker, notifier = null, publisher, now = Date.now, logger }) {
+  constructor({ config, store, checker, notifier = null, publisher, alerts = null, monitorAlerts, mailer = null, links, now = Date.now, logger }) {
     this.config = config;
     this.store = store;
     this.checker = checker;
     this.notifier = notifier;
     this.publisher = publisher ?? { publish: () => false };
+    this.alerts = alerts;
+    this.monitorAlerts = monitorAlerts ?? new MonitorAlerts({ notifier, webhook: config.alertWebhook, now });
+    this.mailer = mailer;
+    this.links = links ?? SubscriberLinks.from(config, store);
     this.now = now;
     this.logger = logger;
     this.stopping = new AbortController();
     /** @type {Map<string, Promise<unknown>>} */
     this.inFlight = new Map();
-    /** @type {Set<Promise<void>>} subscriber mail runs, apart from the checks */
-    this.mailing = new Set();
     /** @type {{ at: number, value: unknown }|null} */
     this.pageCache = null;
+    /** @type {{ at: number, value: unknown }|null} */
+    this.feedCache = null;
   }
 
-  /** Create the `<id>-health` / `<id>-ready` monitors of MONITOR_SEEDS; keep their URL and interval in step with the env. */
+  /**
+   * Create the `<id>-health` / `<id>-ready` monitors of MONITOR_SEEDS; keep their URL and interval in
+   * step with the env. A timeout set by hand that no longer fits a shorter interval is cut to it.
+   */
   seed() {
     const now = this.now();
     for (const s of this.config.seeds) {
@@ -62,8 +81,10 @@ export class StatusService {
             interval_sec: this.config.limits.seedIntervalSec, timeout_ms: StatusService.DEFAULTS.timeoutMs, expect_status: '[200]', fail_threshold: StatusService.DEFAULTS.failThreshold,
             public: 1, paused: 0, origin: 'env', next_at: now, created_by: 'MONITOR_SEEDS', created_at: now, updated_at: now,
           }));
-        } else if (existing.origin === 'env' && (existing.url !== url || existing.interval_sec !== this.config.limits.seedIntervalSec)) {
-          this.store.update({ ...existing, url, interval_sec: this.config.limits.seedIntervalSec, next_at: now, updated_at: now });
+        } else if (existing.origin === 'env') {
+          const interval = this.config.limits.seedIntervalSec;
+          const timeout = Math.min(existing.timeout_ms, interval * 1000);
+          if (existing.url !== url || existing.interval_sec !== interval || existing.timeout_ms !== timeout) this.store.update({ ...existing, url, interval_sec: interval, timeout_ms: timeout, next_at: now, updated_at: now });
         }
       }
     }
@@ -84,7 +105,7 @@ export class StatusService {
    * fixed when the monitor is created. A seeded monitor's URL belongs to MONITOR_SEEDS and cannot be changed here.
    * Creating a heartbeat monitor (or `rotateToken`) returns the ping token once; only its hash is stored.
    * @param {string} id
-   * @param {{ kind?: 'http'|'tcp'|'tls'|'dns'|'heartbeat', dnsType?: 'A'|'AAAA'|'CNAME'|'MX'|'TXT'|'NS', name?: string, description?: string, url?: string, method?: 'GET'|'HEAD', expectText?: string|null, warnDays?: number, graceSec?: number, rotateToken?: boolean, intervalSec?: number, timeoutMs?: number, expectStatus?: number[], failThreshold?: number, public?: boolean, paused?: boolean }} body
+   * @param {{ kind?: 'http'|'tcp'|'tls'|'dns'|'heartbeat', dnsType?: 'A'|'AAAA'|'CNAME'|'MX'|'TXT'|'NS', name?: string, description?: string, url?: string, method?: 'GET'|'HEAD', expectText?: string|null, warnDays?: number|null, graceSec?: number, rotateToken?: boolean, intervalSec?: number, timeoutMs?: number, expectStatus?: number[], failThreshold?: number, public?: boolean, paused?: boolean, alerts?: { emails?: string[], webhookUrl?: string|null, severity?: 'all'|'down_only' }|null }} body
    * @param {string} by
    * @returns {{ monitor: MonitorRow, created: boolean, pingToken: string|null }}
    */
@@ -94,14 +115,14 @@ export class StatusService {
     const kind = existing?.kind ?? body.kind ?? 'http';
     if (existing && body.kind !== undefined && body.kind !== existing.kind) throw new StatusError('INVALID_ARGUMENT', 'the kind of a monitor cannot be changed; create another monitor');
     if (kind === 'heartbeat') {
-      if (body.url !== undefined || body.method !== undefined || body.expectText != null || body.warnDays !== undefined || body.expectStatus !== undefined) throw new StatusError('INVALID_ARGUMENT', 'a heartbeat monitor has no url, method, expectText, warnDays or expectStatus');
+      if (body.url !== undefined || body.method !== undefined || body.expectText != null || body.warnDays != null || body.expectStatus !== undefined) throw new StatusError('INVALID_ARGUMENT', 'a heartbeat monitor has no url, method, expectText, warnDays or expectStatus');
     } else {
       if (!existing && !body.url) throw new StatusError('INVALID_ARGUMENT', 'url is required for a new monitor');
       if (body.graceSec !== undefined || body.rotateToken) throw new StatusError('INVALID_ARGUMENT', 'graceSec and rotateToken belong to heartbeat monitors');
       if (body.expectText != null && kind !== 'http' && kind !== 'dns') throw new StatusError('INVALID_ARGUMENT', 'expectText belongs to http and dns monitors');
       if (body.dnsType !== undefined && kind !== 'dns') throw new StatusError('INVALID_ARGUMENT', 'dnsType belongs to dns monitors');
       if (kind === 'dns' && body.url !== undefined && !StatusService.HOSTNAME.test(body.url)) throw new StatusError('INVALID_ARGUMENT', 'a dns monitor\'s url is a host name, e.g. example.com');
-      if (body.warnDays !== undefined && kind !== 'tls') throw new StatusError('INVALID_ARGUMENT', 'warnDays belongs to tls monitors');
+      if (body.warnDays != null && kind !== 'tls') throw new StatusError('INVALID_ARGUMENT', 'warnDays belongs to tls monitors');
       if (kind !== 'http' && (body.method !== undefined || body.expectStatus !== undefined)) throw new StatusError('INVALID_ARGUMENT', 'method and expectStatus belong to http monitors');
     }
     if (!existing && this.store.count() >= this.config.limits.maxMonitors) throw new StatusError('LIMIT_EXCEEDED', `at most ${this.config.limits.maxMonitors} monitors`);
@@ -109,6 +130,7 @@ export class StatusService {
     if (body.url !== undefined && existing?.origin !== 'env' && kind !== 'dns') {
       try { this.checker.guard.check(body.url); } catch (err) { throw new StatusError('TARGET_NOT_ALLOWED', /** @type {Error} */ (err).message); }
     }
+    const route = body.alerts === undefined ? existing?.alert_route ?? null : this.#alertRoute(body.alerts);
     const d = StatusService.DEFAULTS;
     const now = this.now();
     const interval = body.intervalSec ?? existing?.interval_sec ?? d.intervalSec;
@@ -129,7 +151,7 @@ export class StatusService {
       url: kind === 'heartbeat' ? '' : body.url ?? existing?.url,
       method: body.method ?? existing?.method ?? d.method,
       expect_text: body.expectText === undefined ? existing?.expect_text ?? null : body.expectText,
-      warn_days: kind === 'tls' ? body.warnDays ?? existing?.warn_days ?? d.warnDays : null,
+      warn_days: kind === 'tls' ? (body.warnDays === undefined ? existing?.warn_days ?? null : body.warnDays) : null,
       grace_sec: kind === 'heartbeat' ? body.graceSec ?? existing?.grace_sec ?? d.graceSec : null,
       ping_hash: token ? StatusService.hashToken(token) : existing?.ping_hash ?? null,
       interval_sec: interval,
@@ -140,11 +162,30 @@ export class StatusService {
       paused: paused ? 1 : 0,
       next_at: reschedule ? (kind === 'heartbeat' ? now + (interval + (body.graceSec ?? d.graceSec)) * 1000 : now) : /** @type {MonitorRow} */ (existing).next_at,
       updated_at: now,
+      alert_route: route,
     });
     if (m.expect_text !== null && m.method === 'HEAD') throw new StatusError('INVALID_ARGUMENT', 'expectText needs method GET: a HEAD response has no body');
     if (existing) this.store.update(m); else this.store.insert(m);
-    this.pageCache = null;
+    this.#changed();
     return { monitor: this.get(id), created: !existing, pingToken: token };
+  }
+
+  /**
+   * Validate a monitor's alert routing; null clears it (the global recipients again).
+   * @param {{ emails?: string[], webhookUrl?: string|null, severity?: 'all'|'down_only' }|null} input @returns {string|null} JSON
+   */
+  #alertRoute(input) {
+    if (input === null) return null;
+    const emails = [...new Set((input.emails ?? []).map((e) => e.trim().toLowerCase()))];
+    // atc-notify accepts at most 10 recipients per message.
+    if (emails.length > 10) throw new StatusError('INVALID_ARGUMENT', 'alerts.emails may list at most 10 addresses');
+    for (const e of emails) if (!StatusService.EMAIL.test(e)) throw new StatusError('INVALID_ARGUMENT', `alerts.emails entry "${e}" is not an e-mail address`);
+    const webhookUrl = input.webhookUrl ?? null;
+    if (webhookUrl !== null) {
+      const problem = this.monitorAlerts.problem(webhookUrl);
+      if (problem) throw new StatusError('TARGET_NOT_ALLOWED', problem);
+    }
+    return JSON.stringify({ emails, webhookUrl, severity: input.severity ?? 'all' });
   }
 
   /** @param {string} token */
@@ -171,7 +212,7 @@ export class StatusService {
     const m = this.get(id);
     if (m.origin === 'env') throw new StatusError('INVALID_STATE', 'this monitor comes from MONITOR_SEEDS and would come back on restart; pause it instead');
     this.store.delete(id);
-    this.pageCache = null;
+    this.#changed();
   }
 
   /** Check one monitor now, paused or not. @param {string} id */
@@ -201,35 +242,114 @@ export class StatusService {
 
   /**
    * Plan a window. Failures of the listed monitors (every monitor when none are listed) open no
-   * incident and send no alert while it is active.
-   * @param {{ title: string, message?: string, monitors?: string[]|null, startsAt: string, endsAt: string }} input @param {string} by
+   * incident and send no alert while it is active. With `recurrence` the next occurrence is created
+   * when this one ends (see {@link rollMaintenance}).
+   * @param {{ title: string, message?: string, monitors?: string[]|null, startsAt: string, endsAt: string, recurrence?: import('../types.js').Recurrence|null }} input @param {string} by
    */
   createMaintenance(input, by) {
     const starts = Date.parse(input.startsAt);
     const ends = Date.parse(input.endsAt);
     if (!Number.isFinite(starts) || !Number.isFinite(ends)) throw new StatusError('INVALID_ARGUMENT', 'startsAt and endsAt must be ISO date-times');
-    if (ends <= starts) throw new StatusError('INVALID_ARGUMENT', 'endsAt must be after startsAt');
     if (ends <= this.now()) throw new StatusError('INVALID_ARGUMENT', 'the window has already ended');
-    if (ends - starts > 30 * StatusService.DAY) throw new StatusError('INVALID_ARGUMENT', 'a window may last at most 30 days');
-    const monitors = input.monitors?.length ? [...new Set(input.monitors)] : null;
-    for (const id of monitors ?? []) this.get(id);
+    this.#checkWindow(starts, ends, input.recurrence ?? null);
+    const monitors = this.#windowMonitors(input.monitors);
     const now = this.now();
     const id = Ids.create('mnt', now);
-    this.store.maintInsert({ id, title: input.title, message: input.message ?? '', monitors: monitors ? JSON.stringify(monitors) : null, starts_at: starts, ends_at: ends, created_by: by, created_at: now });
-    this.pageCache = null;
+    this.store.maintInsert({ id, title: input.title, message: input.message ?? '', monitors, starts_at: starts, ends_at: ends, created_by: by, created_at: now, recurrence: input.recurrence ? JSON.stringify(input.recurrence) : null, series: id, occurrence: 1, updated_at: now });
+    this.#changed();
     return /** @type {import('../types.js').MaintenanceRow} */ (this.store.maint(id));
   }
 
-  /** End or cancel a window. @param {string} id */
-  deleteMaintenance(id) {
-    if (!this.store.maintDelete(id)) throw new StatusError('MAINTENANCE_NOT_FOUND', `no maintenance window "${id}"`);
+  /**
+   * Change a window that has not ended. Omitted fields keep their value. An `endsAt` at or before now
+   * on an active window ends it now (its history stays, unlike DELETE). A changed `recurrence` applies
+   * to the occurrences created from this window on; `null` makes this the last one.
+   * @param {string} id
+   * @param {{ title?: string, message?: string, monitors?: string[]|null, startsAt?: string, endsAt?: string, recurrence?: import('../types.js').Recurrence|null }} input
+   */
+  updateMaintenance(id, input) {
+    const w = this.store.maint(id);
+    if (!w) throw new StatusError('MAINTENANCE_NOT_FOUND', `no maintenance window "${id}"`);
+    const now = this.now();
+    if (w.ends_at <= now) throw new StatusError('INVALID_STATE', 'the window has ended; ended windows are history and cannot be changed');
+    const active = w.starts_at <= now;
+    const starts = input.startsAt === undefined ? w.starts_at : Date.parse(input.startsAt);
+    let ends = input.endsAt === undefined ? w.ends_at : Date.parse(input.endsAt);
+    if (!Number.isFinite(starts) || !Number.isFinite(ends)) throw new StatusError('INVALID_ARGUMENT', 'startsAt and endsAt must be ISO date-times');
+    if (active && input.startsAt !== undefined && starts !== w.starts_at && starts > now) throw new StatusError('INVALID_ARGUMENT', 'an active window cannot be moved into the future; end it and plan another');
+    if (ends <= now) {
+      if (!active) throw new StatusError('INVALID_ARGUMENT', 'the window would end before it starts; delete it to cancel it');
+      ends = now;
+    }
+    const recurrence = input.recurrence === undefined ? (w.recurrence ? /** @type {import('../types.js').Recurrence} */ (JSON.parse(w.recurrence)) : null) : input.recurrence;
+    this.#checkWindow(starts, ends, recurrence);
+    const monitors = input.monitors === undefined ? w.monitors : this.#windowMonitors(input.monitors);
+    this.store.maintUpdate({ ...w, title: input.title ?? w.title, message: input.message ?? w.message, monitors, starts_at: starts, ends_at: ends, recurrence: recurrence ? JSON.stringify(recurrence) : null, updated_at: now });
+    this.#changed();
+    return /** @type {import('../types.js').MaintenanceRow} */ (this.store.maint(id));
+  }
+
+  /** @param {number} starts @param {number} ends @param {import('../types.js').Recurrence|null} recurrence */
+  #checkWindow(starts, ends, recurrence) {
+    if (ends <= starts) throw new StatusError('INVALID_ARGUMENT', 'endsAt must be after startsAt');
+    if (ends - starts > 30 * StatusService.DAY) throw new StatusError('INVALID_ARGUMENT', 'a window may last at most 30 days');
+    const problem = recurrence ? MaintenanceCalendar.problem(recurrence, starts, ends) : null;
+    if (problem) throw new StatusError('INVALID_ARGUMENT', problem);
+  }
+
+  /** @param {string[]|null|undefined} input @returns {string|null} */
+  #windowMonitors(input) {
+    const monitors = input?.length ? [...new Set(input)] : null;
+    for (const id of monitors ?? []) this.get(id);
+    return monitors ? JSON.stringify(monitors) : null;
+  }
+
+  /** Something on the public page changed. (The RSS feed is not reset: it is rendered at most once a minute.) */
+  #changed() {
     this.pageCache = null;
   }
 
-  /** Active and upcoming windows, then the most recent past ones. */
-  listMaintenance() {
+  /**
+   * Create the next occurrence of every recurring window that has ended. Occurrences whose end has
+   * already passed (the service was down) are skipped; a series ends at `count` or `until`.
+   * @returns {number} windows created
+   */
+  rollMaintenance() {
     const now = this.now();
-    return { current: this.store.maintCurrent(now), past: this.store.maintPast(now, now - 30 * StatusService.DAY, 50) };
+    let created = 0;
+    for (const w of this.store.maintDue(now)) {
+      const rec = /** @type {import('../types.js').Recurrence} */ (JSON.parse(/** @type {string} */ (w.recurrence)));
+      const next = MaintenanceCalendar.next({ starts_at: w.starts_at, ends_at: w.ends_at, occurrence: Number(w.occurrence ?? 1) }, rec, now);
+      const id = Ids.create('mnt', now);
+      const row = next ? { id, title: w.title, message: w.message, monitors: w.monitors, starts_at: next.starts, ends_at: next.ends, created_by: w.created_by, created_at: now, recurrence: w.recurrence, series: w.series ?? w.id, occurrence: next.occurrence, updated_at: now } : null;
+      if (this.store.maintRoll(w.id, row) && row) created++;
+    }
+    if (created) this.#changed();
+    return created;
+  }
+
+  /** Cancel a window (and the series, if it repeats). @param {string} id */
+  deleteMaintenance(id) {
+    if (!this.store.maintDelete(id)) throw new StatusError('MAINTENANCE_NOT_FOUND', `no maintenance window "${id}"`);
+    this.#changed();
+  }
+
+  /**
+   * One page of windows. The cursor is `<time>~<id>` from the previous page.
+   * @param {{ state?: 'current'|'upcoming'|'past', limit?: number, cursor?: string }} q
+   */
+  listMaintenance(q = {}) {
+    const limit = q.limit ?? 50;
+    let after;
+    if (q.cursor !== undefined) {
+      const m = /^([0-9]{1,15})~(mnt_[0-9a-z]{6,12}[0-9a-f]{16})$/.exec(q.cursor);
+      if (!m) throw new StatusError('INVALID_CURSOR', 'cursor is not a nextCursor of this list');
+      after = { at: Number(m[1]), id: m[2] };
+    }
+    const rows = this.store.maintPage({ state: q.state, now: this.now(), after, limit: limit + 1 });
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return { items: page, nextCursor: rows.length > limit && last ? `${q.state === 'past' ? last.ends_at : last.starts_at}~${last.id}` : null };
   }
 
   /** The active window covering a monitor, if any. @param {string} monitor @param {number} at */
@@ -254,8 +374,21 @@ export class StatusService {
       const m = this.store.monitor(incident.monitor);
       if (m) await this.#notify('closed', /** @type {IncidentRow} */ (this.store.incident(id)), m);
     }
-    this.pageCache = null;
+    this.#changed();
     return { incident: /** @type {IncidentRow} */ (this.store.incident(id)), updates: this.store.updates(id) };
+  }
+
+  /**
+   * Set or clear an incident's post-mortem: plain text (control characters dropped, line breaks
+   * kept), escaped wherever it is shown; the public page shows it once the incident is resolved.
+   * @param {string} id @param {string|null} text
+   */
+  setPostmortem(id, text) {
+    if (!this.store.incident(id)) throw new StatusError('INCIDENT_NOT_FOUND', `no incident "${id}"`);
+    const clean = text === null ? '' : text.replace(/\r\n?/g, '\n').replace(StatusService.CONTROL, '').trim();
+    this.store.setPostmortem(id, clean || null, clean ? this.now() : null);
+    this.#changed();
+    return /** @type {IncidentRow} */ (this.store.incident(id));
   }
 
   // ---- status page subscribers (double opt-in)
@@ -282,7 +415,11 @@ export class StatusService {
     if (!existing && this.store.subscriberCounts().confirmed >= this.config.page.maxSubscribers) throw new StatusError('LIMIT_EXCEEDED', 'the subscriber list is full');
     const token = randomBytes(24).toString('base64url');
     if (existing) this.store.subscriberToken(existing.id, StatusService.hashToken(token), now);
-    else this.store.subscriberInsert(Ids.create('sub', now), address, StatusService.hashToken(token), now);
+    else {
+      const id = Ids.create('sub', now);
+      // Nothing usable is stored for the unsubscribe link: only the hash of its HMAC-derived token (the column is NOT NULL UNIQUE).
+      this.store.subscriberInsert(id, address, StatusService.hashToken(token), SubscriberLinks.hash(this.links.token(id)), now);
+    }
     try {
       await this.notifier.subscriberConfirm(address, `${this.config.page.publicUrl}/status/subscribe/${token}`, this.config.page.title);
     } catch (err) {
@@ -299,11 +436,54 @@ export class StatusService {
     this.store.subscriberConfirm(s.id, this.now());
   }
 
-  /** @param {string} token */
+  /**
+   * The confirmed subscriber a mail link names: an HMAC token, or a pre-v3 token by its hash.
+   * @param {string} token @returns {import('../types.js').SubscriberRow}
+   */
+  subscriberOf(token) {
+    const ref = this.links.parse(token);
+    const s = ref === null ? undefined : 'id' in ref ? this.store.subscriber(ref.id) : this.store.subscriberByUnsub(ref.hash);
+    if (!s?.confirmed_at) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'this link is not valid');
+    return s;
+  }
+
+  /** @param {string} token @returns {string} the subscriber's id */
   unsubscribe(token) {
-    const s = this.store.subscriberByUnsub(token);
-    if (!s) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'this link is not valid');
+    const s = this.subscriberOf(token);
     this.store.subscriberDelete(s.id);
+    return s.id;
+  }
+
+  /** Public monitors a subscriber can choose from, by name. */
+  publicMonitors() {
+    return this.list().filter((m) => m.public === 1).map((m) => ({ id: m.id, name: m.name })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** What a subscriber hears about. @param {import('../types.js').SubscriberRow} s */
+  static preferencesOf(s) {
+    return { id: s.id, monitors: s.monitors ? /** @type {string[]} */ (JSON.parse(s.monitors)) : null, digest: s.digest ?? 'none' };
+  }
+
+  /**
+   * Change what a subscriber hears about: `monitors` (public monitor ids; null = all) and `digest`
+   * (`none` = a mail per incident; `daily`/`weekly` = one summary per period instead). Omitted fields
+   * keep their value. A new digest choice starts its first period now.
+   * @param {string} token @param {{ monitors?: string[]|null, digest?: 'none'|'daily'|'weekly' }} input
+   */
+  setPreferences(token, input) {
+    const s = this.subscriberOf(token);
+    const current = StatusService.preferencesOf(s);
+    let monitors = current.monitors;
+    if (input.monitors !== undefined) {
+      const publicIds = new Set(this.publicMonitors().map((m) => m.id));
+      monitors = input.monitors === null || input.monitors.length === 0 ? null : [...new Set(input.monitors)];
+      for (const id of monitors ?? []) if (!publicIds.has(id)) throw new StatusError('INVALID_ARGUMENT', `"${id}" is not a monitor on this status page`);
+    }
+    const digest = input.digest ?? current.digest;
+    if (!['none', 'daily', 'weekly'].includes(digest)) throw new StatusError('INVALID_ARGUMENT', 'digest is none, daily or weekly');
+    this.store.subscriberPrefs(s.id, monitors, digest);
+    if (digest !== current.digest) this.store.subscriberDigestAt(s.id, this.now());
+    return StatusService.preferencesOf(/** @type {import('../types.js').SubscriberRow} */ (this.store.subscriber(s.id)));
   }
 
   /** @param {string} id */
@@ -323,53 +503,52 @@ export class StatusService {
     };
   }
 
-  /** Resolves when every running check and subscriber mail run has finished. */
+  /** Resolves when every running check (and the alert it is delivering) has finished. */
   async idle() {
-    await Promise.allSettled([...this.inFlight.values(), ...this.mailing]);
+    await Promise.allSettled([...this.inFlight.values()]);
   }
 
-  /** Subscriber mails sent at once. */
-  static MAIL_CONCURRENCY = 4;
-
-  /** @param {'opened'|'closed'} event @param {IncidentRow} incident @param {MonitorRow} m */
-  async #mailSubscribers(event, incident, m) {
-    const subs = this.store.subscribersConfirmed();
-    const notifier = /** @type {NonNullable<typeof this.notifier>} */ (this.notifier);
-    let next = 0;
-    const worker = async () => {
-      while (next < subs.length && !this.stopping.signal.aborted) {
-        const s = subs[next++];
-        try {
-          await notifier.subscriberIncident(event, incident, m, s.email, `${this.config.page.publicUrl}/status/unsubscribe/${s.unsub_token}`, this.config.page.title);
-        } catch (err) {
-          this.logger?.warn({ subscriber: s.id, error: err instanceof Error ? err.message : String(err) }, 'subscriber mail failed');
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(StatusService.MAIL_CONCURRENCY, subs.length) }, worker));
-  }
-
-  /** @param {MonitorRow} m @returns {'up'|'down'|'degraded'|'unknown'|'paused'|'maintenance'} */
+  /**
+   * `degraded`: the last check failed below the threshold, or it passed with a warning (a TLS
+   * certificate that expires within its warning days).
+   * @param {MonitorRow} m @returns {'up'|'down'|'degraded'|'unknown'|'paused'|'maintenance'}
+   */
   stateOf(m) {
     if (m.paused === 1) return 'paused';
     if (this.maintenanceOf(m.id, this.now())) return 'maintenance';
     if (this.store.openOf(m.id)) return 'down';
     if (m.last_ok === null) return 'unknown';
-    return m.last_ok === 1 ? 'up' : 'degraded';
+    return m.last_ok === 1 && !m.warning ? 'up' : 'degraded';
   }
 
-  /** Share of successful checks and mean latency over the last `days`. @param {string} id @param {number} days */
+  /** Merged maintenance spans of a monitor within [from, to]. @param {string} id @param {number} from @param {number} to */
+  maintenanceSpans(id, from, to) {
+    const spans = this.store.maintOverlapping(from, to).filter((w) => w.monitors === null || /** @type {string[]} */ (JSON.parse(w.monitors)).includes(id)).map((w) => /** @type {[number, number]} */ ([w.starts_at, w.ends_at]));
+    return MaintenanceCalendar.merge(spans, from, to);
+  }
+
+  /**
+   * Uptime and mean latency over the last `days`, leaving out the time the monitor spent inside its
+   * maintenance windows. Up to 7 days (and within CHECK_RETENTION_DAYS) it is the share of passing
+   * checks; longer windows (30 d) are measured from incident durations, which are kept
+   * INCIDENT_RETENTION_DAYS, so brief failures below the threshold do not count there.
+   * @param {string} id @param {number} days
+   */
   uptime(id, days) {
     const now = this.now();
     const since = now - days * StatusService.DAY;
-    const w = this.store.window(id, since);
-    if (days <= this.config.limits.checkRetentionDays) return { checks: w.total, uptime: w.total ? Math.round((w.ok / w.total) * 100_000) / 1_000 : null, avgMs: w.avgMs, basis: 'checks' };
-    // Checks older than CHECK_RETENTION_DAYS are gone, so a longer window is measured from incident durations (kept INCIDENT_RETENTION_DAYS).
+    const skip = this.maintenanceSpans(id, since, now);
+    const w = this.store.window(id, since, skip);
+    if (days <= 7 && days <= this.config.limits.checkRetentionDays) return { checks: w.total, uptime: w.total ? Math.round((w.ok / w.total) * 100_000) / 1_000 : null, avgMs: w.avgMs, basis: 'checks' };
     const m = this.store.monitor(id);
     const start = Math.max(since, m?.created_at ?? since);
-    const span = now - start;
+    const span = now - start - MaintenanceCalendar.covered(skip, start, now);
     let down = 0;
-    for (const i of this.store.incidentsOverlapping(id, start)) down += Math.max(0, Math.min(i.closed_at ?? now, now) - Math.max(i.opened_at, start));
+    for (const i of this.store.incidentsOverlapping(id, start)) {
+      const from = Math.max(i.opened_at, start);
+      const to = Math.min(i.closed_at ?? now, now);
+      if (to > from) down += to - from - MaintenanceCalendar.covered(skip, from, to);
+    }
     return { checks: w.total, uptime: span > 0 ? Math.round((1 - down / span) * 100_000) / 1_000 : null, avgMs: w.avgMs, basis: 'incidents' };
   }
 
@@ -393,13 +572,14 @@ export class StatusService {
     const names = new Map(ms.map((m) => [m.id, m.name]));
     const monitors = ms.map((m) => {
       const state = this.stateOf(m);
-      return { name: m.name, state, uptime24h: this.uptime(m.id, 1).uptime, uptime7d: this.uptime(m.id, 7).uptime, latencyMs: m.last_ok === 1 ? m.last_latency_ms : null, checkedAt: m.last_check_at === null ? null : new Date(m.last_check_at).toISOString() };
+      return { name: m.name, state, warning: state === 'degraded' && m.last_ok === 1 && m.warning ? 'tls_expiring' : null, uptime24h: this.uptime(m.id, 1).uptime, uptime7d: this.uptime(m.id, 7).uptime, latencyMs: m.last_ok === 1 ? m.last_latency_ms : null, checkedAt: m.last_check_at === null ? null : new Date(m.last_check_at).toISOString() };
     });
     const states = new Set(monitors.map((m) => m.state));
     const overall = states.has('down') ? 'outage' : states.has('degraded') ? 'degraded' : states.has('maintenance') ? 'maintenance' : 'operational';
     const incidents = this.store.incidents({ monitors: ids, limit: 20 }).map((i) => ({
       monitor: names.get(i.monitor) ?? i.monitor, openedAt: new Date(i.opened_at).toISOString(), closedAt: i.closed_at === null ? null : new Date(i.closed_at).toISOString(),
       durationSec: Math.round(((i.closed_at ?? now) - i.opened_at) / 1000),
+      postmortem: i.closed_at === null ? null : i.postmortem ?? null,
       updates: this.store.updates(i.id).map((u) => ({ status: u.status, message: u.message, at: new Date(u.at).toISOString() })),
     }));
     const publicIds = new Set(ids);
@@ -410,6 +590,37 @@ export class StatusService {
     const value = { title: this.config.page.title, overall, updatedAt: new Date(now).toISOString(), monitors, incidents, maintenance, subscribe: this.subscriptionsEnabled };
     this.pageCache = { at: now, value };
     return value;
+  }
+
+  /**
+   * Entries of the public RSS feed, newest first: incidents of public monitors (their resolution and
+   * post-mortem once closed) and maintenance windows touching them (not ended, or ended within 30 days).
+   * Names only, as on the public page.
+   * @returns {{ id: string, title: string, description: string, at: number }[]}
+   */
+  feedEntries() {
+    const now = this.now();
+    const ms = this.list().filter((m) => m.public === 1);
+    const names = new Map(ms.map((m) => [m.id, m.name]));
+    const utc = (/** @type {number} */ t) => `${new Date(t).toISOString().replace('T', ' ').slice(0, 16)} UTC`;
+    const incidents = this.store.incidents({ monitors: [...names.keys()], limit: 20 }).map((i) => {
+      const name = names.get(i.monitor) ?? i.monitor;
+      const updates = this.store.updates(i.id);
+      const latest = updates.at(-1);
+      const parts = [`Down since ${utc(i.opened_at)}.`];
+      if (i.closed_at !== null) parts.push(`Resolved at ${utc(i.closed_at)}.`);
+      if (latest) parts.push(`${latest.status}: ${latest.message}`);
+      if (i.closed_at !== null && i.postmortem) parts.push(`Post-mortem: ${i.postmortem.slice(0, 4_000)}`);
+      return { id: i.id, title: `${i.closed_at === null ? 'Ongoing' : 'Resolved'}: ${name}`, description: parts.join('\n\n'), at: Math.max(i.closed_at ?? i.opened_at, latest?.at ?? 0, i.postmortem_at ?? 0) };
+    });
+    const maintenance = this.store.maintPage({ now, limit: 50 })
+      .filter((w) => w.ends_at > now - 30 * StatusService.DAY && (w.monitors === null || /** @type {string[]} */ (JSON.parse(w.monitors)).some((x) => names.has(x))))
+      .slice(0, 20)
+      .map((w) => {
+        const affected = w.monitors === null ? 'all services' : /** @type {string[]} */ (JSON.parse(w.monitors)).filter((x) => names.has(x)).map((x) => names.get(x)).join(', ');
+        return { id: w.id, title: `Maintenance: ${w.title}`, description: `${utc(w.starts_at)} to ${utc(w.ends_at)}, ${affected}.${w.message ? `\n\n${w.message}` : ''}`, at: Number(w.updated_at ?? w.created_at) };
+      });
+    return [...incidents, ...maintenance].sort((a, b) => b.at - a.at).slice(0, 40);
   }
 
   /** @param {MonitorRow} m @returns {Promise<CheckResult>} */
@@ -437,35 +648,53 @@ export class StatusService {
     const failures = r.ok ? 0 : m.consecutive_failures + 1;
     this.store.record(id, at, r, failures);
     const open = this.store.openOf(id);
+    /** @type {Promise<void>[]} */
+    const alerts = [];
     if (r.ok && open) {
-      if (this.store.closeIncident(open.id, at)) await this.#notify('closed', /** @type {IncidentRow} */ (this.store.incident(open.id)), m);
+      if (this.store.closeIncident(open.id, at)) alerts.push(this.#notify('closed', /** @type {IncidentRow} */ (this.store.incident(open.id)), m));
     } else if (!r.ok && open) {
       this.store.failIncident(open.id, String(r.error));
     } else if (!r.ok && failures >= m.fail_threshold && !this.maintenanceOf(id, at)) {
       const incidentId = Ids.create('inc', at);
       this.store.openIncident(incidentId, id, at, String(r.error), failures);
-      await this.#notify('opened', /** @type {IncidentRow} */ (this.store.incident(incidentId)), m);
+      alerts.push(this.#notify('opened', /** @type {IncidentRow} */ (this.store.incident(incidentId)), m));
     }
-    this.pageCache = null;
+    if (r.ok && r.warning && r.certFingerprint && r.certFingerprint !== m.tls_alerted) alerts.push(this.#tlsExpiring(m, r));
+    this.#changed();
+    // A recovery and a certificate warning can come from the same check; they go out together.
+    await Promise.all(alerts);
+  }
+
+  /**
+   * The first check that sees a certificate expiring within its warning days raises one
+   * `tls_expiring` alert for that certificate (by fingerprint); a renewed certificate starts over.
+   * @param {MonitorRow} m @param {CheckResult} r
+   */
+  async #tlsExpiring(m, r) {
+    this.store.tlsAlerted(m.id, /** @type {string} */ (r.certFingerprint));
+    const certificate = { expiresAt: r.certExpiresAt ?? null, warning: /** @type {string} */ (r.warning) };
+    this.logger?.warn({ monitor: m.id, warning: r.warning }, 'tls certificate expires soon');
+    this.publisher.publish('monitor.tls_expiring', { monitor: m.id, name: m.name, expiresAt: certificate.expiresAt === null ? null : new Date(certificate.expiresAt).toISOString() });
+    const raised = this.alerts ? await this.alerts.raise({ type: 'tls_expiring', data: { id: m.id, name: m.name, warning: r.warning, expiresAt: certificate.expiresAt === null ? null : new Date(certificate.expiresAt).toISOString() }, source: 'atc-status' }, { notify: false }) : null;
+    const alert = raised ? this.store.alert(raised.id) : undefined;
+    const failed = await this.monitorAlerts.deliver('tls_expiring', m, { alert, certificate });
+    if (failed && raised) this.store.alertNotifyError(raised.id, failed);
+    if (failed) this.logger?.warn({ monitor: m.id, error: failed }, 'tls alert delivery failed');
   }
 
   /** @param {'opened'|'closed'} event @param {IncidentRow} incident @param {MonitorRow} m */
   async #notify(event, incident, m) {
     this.logger?.[event === 'opened' ? 'warn' : 'info']({ monitor: m.id, incident: incident.id }, `incident ${event}`);
     this.publisher.publish(`incident.${event}`, { id: incident.id, monitor: m.id, name: m.name, cause: incident.cause, failures: Number(incident.failures) });
-    if (!this.notifier) return;
-    try {
-      await this.notifier.incident(event, incident, m);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.store.setNotifyError(incident.id, `${event}: ${message}`);
-      this.logger?.warn({ incident: incident.id, error: message }, 'incident alert failed');
+    // Subscribers of the public page hear about public monitors only. Their mails are queued (one
+    // statement) and sent by the mail queue, never inside the monitor's check slot.
+    if (m.public === 1 && this.subscriptionsEnabled && this.mailer) {
+      try { this.mailer.enqueueIncident(event, incident, m); } catch (err) { this.logger?.error({ err, incident: incident.id }, 'subscriber mails not queued'); }
     }
-    // Subscribers of the public page hear about public monitors only. The mail run is not awaited:
-    // with thousands of subscribers it would hold the monitor's check slot for minutes.
-    if (m.public !== 1 || !this.subscriptionsEnabled) return;
-    /** @type {Promise<void>} */
-    const run = this.#mailSubscribers(event, incident, m).finally(() => this.mailing.delete(run));
-    this.mailing.add(run);
+    const failed = await this.monitorAlerts.deliver(event, m, { incident });
+    if (failed) {
+      this.store.setNotifyError(incident.id, `${event}: ${failed}`);
+      this.logger?.warn({ incident: incident.id, error: failed }, 'incident alert failed');
+    }
   }
 }

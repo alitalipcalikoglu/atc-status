@@ -75,7 +75,7 @@ test('incident updates: written updates appear on the public page; resolved clos
   const notifier = {
     incident: async (/** @type {string} */ ev) => { mails.push(`alert:${ev}`); },
     subscriberConfirm: async (/** @type {string} */ to, /** @type {string} */ link) => { mails.push(`confirm:${to}:${link}`); },
-    subscriberIncident: async (/** @type {string} */ ev, /** @type {any} */ _i, /** @type {any} */ _m, /** @type {string} */ to, /** @type {string} */ unsub) => { mails.push(`sub:${ev}:${to}:${unsub}`); },
+    subscriberIncident: async (/** @type {string} */ ev, /** @type {any} */ _i, /** @type {any} */ _m, /** @type {string} */ to, /** @type {{ unsubscribe: string }} */ links) => { mails.push(`sub:${ev}:${to}:${links.unsubscribe}`); },
   };
   const s = testService({ STATUS_PUBLIC_URL: 'https://status.example.test', MAX_SUBSCRIBERS: '2' }, { now: clock.now, notifier });
   const url = 'https://api.example.com/health';
@@ -93,6 +93,7 @@ test('incident updates: written updates appear on the public page; resolved clos
   assert.equal(mails.filter((m) => m.startsWith('confirm:')).length, 1, 'an address already subscribed gets no second mail');
 
   await s.service.checkNow('api');
+  await s.mailer.idle();
   const [open] = s.store.openAll();
   const subMail = /** @type {string} */ (mails.find((m) => m.startsWith('sub:opened:reader@example.com:')));
   assert.ok(subMail, 'the subscriber was told');
@@ -102,6 +103,7 @@ test('incident updates: written updates appear on the public page; resolved clos
   await s.service.updateIncident(open.id, { status: 'resolved', message: 'Fixed.' }, 'ops');
   assert.notEqual(s.store.incident(open.id)?.closed_at, null, 'resolved closes the incident');
   assert.ok(mails.includes('alert:closed'));
+  await s.mailer.idle();
   await assert.rejects(s.service.updateIncident('inc_x', { status: 'monitoring', message: 'x' }, 'ops'), code('INCIDENT_NOT_FOUND'));
 
   const subMails = mails.filter((m) => m.startsWith('sub:'));
@@ -141,8 +143,8 @@ test('HTTP: maintenance and update routes, the public subscription pages, the st
   let res = await app.inject({ method: 'POST', url: '/v1/maintenance', headers: h, payload: { title: 'Network work', startsAt: new Date(Date.now() - 1000).toISOString(), endsAt: new Date(Date.now() + 3_600_000).toISOString() } });
   assert.equal(res.statusCode, 201, res.body);
   assert.equal(res.json().maintenance.state, 'active');
-  res = await app.inject({ url: '/v1/maintenance', headers: h });
-  assert.equal(res.json().current.length, 1);
+  res = await app.inject({ url: '/v1/maintenance?state=current', headers: h });
+  assert.deepEqual([res.json().items.length, res.json().nextCursor], [1, null]);
   const html = (await app.inject({ url: '/status' })).body;
   assert.match(html, /Network work/);
   assert.match(html, /<form class="sub" method="post" action="status\/subscribe">/);

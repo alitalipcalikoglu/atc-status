@@ -22,6 +22,12 @@ test('seed: health and ready monitors per MONITOR_SEEDS entry, idempotent, URL f
   moved.service.seed();
   assert.deepEqual([moved.store.monitor('atc-auth-health')?.url, moved.store.monitor('atc-auth-health')?.name, moved.store.monitor('atc-auth-health')?.paused], ['http://10.0.0.5:3002/health', 'Auth', 1], 'the URL follows the env, edits stay');
   assert.equal(moved.store.monitor('atc-auth-health')?.interval_sec, 45, 'SEED_INTERVAL_SEC follows the env too');
+  // A timeout set by hand that no longer fits a shorter SEED_INTERVAL_SEC is cut to the interval (regression: the seed left timeout > interval).
+  moved.store.update({ .../** @type {any} */ (moved.store.monitor('atc-auth-health')), timeout_ms: 40_000 });
+  const shorter = testService({ MONITOR_SEEDS: 'atc-auth=http://10.0.0.5:3002', SEED_INTERVAL_SEC: '20' });
+  shorter.store.insert(/** @type {any} */ ({ ...moved.store.monitor('atc-auth-health') }));
+  shorter.service.seed();
+  assert.deepEqual([shorter.store.monitor('atc-auth-health')?.interval_sec, shorter.store.monitor('atc-auth-health')?.timeout_ms], [20, 20_000]);
   assert.throws(() => t.service.put('atc-auth-ready', { url: 'https://example.com/x' }, 'console'), code('INVALID_ARGUMENT'));
   assert.throws(() => t.service.delete('atc-auth-ready'), code('INVALID_STATE'));
 });
@@ -69,7 +75,7 @@ test('incidents: open after failThreshold failures in a row, one per monitor, cl
   notifyFails = true;
   await t.service.checkNow('api');
   const closed = t.store.incident(open.id);
-  assert.deepEqual([closed?.closed_at, closed?.notify_error, t.service.stateOf(t.service.get('api')), t.service.get('api').consecutive_failures], [clock.now(), 'closed: atc-notify responded 503', 'up', 0]);
+  assert.deepEqual([closed?.closed_at, closed?.notify_error, t.service.stateOf(t.service.get('api')), t.service.get('api').consecutive_failures], [clock.now(), 'closed: email: atc-notify responded 503', 'up', 0]);
   assert.deepEqual(published.map((e) => e.slice(0, 3).concat(e[4])), [['incident.opened', open.id, 'api', 'id,monitor,name,cause,failures'], ['incident.closed', open.id, 'api', 'id,monitor,name,cause,failures']], 'no URL or error text leaves the service');
   assert.deepEqual(t.service.stats(), { monitors: 1, up: 1, down: 0, degraded: 0, unknown: 0, paused: 0, maintenance: 0, openIncidents: 0, incidents24h: 1, openAlerts: 0, criticalAlerts: 0, notify: true });
   const up = t.service.uptime('api', 1);
@@ -159,10 +165,10 @@ test('subscriber mail runs apart from the check; manual resolve resets the failu
   const started = Date.now();
   await t.service.checkNow('api');
   assert.ok(Date.now() - started < 1_000 && t.store.openAll().length === 1, 'the check settled while the mails are still pending');
-  assert.deepEqual([mailed.length, t.service.mailing.size], [3, 1], 'all three subscribers in flight (within MAIL_CONCURRENCY), one run tracked');
+  assert.deepEqual([mailed.length, t.mailer.workers.size, t.store.mailPending()], [3, 3, 3], 'three queued mails in flight on the mail queue (within CONCURRENCY), none inside the check');
   for (const r of release.splice(0)) r();
-  await t.service.idle();
-  assert.equal(t.service.mailing.size, 0);
+  await t.mailer.idle();
+  assert.deepEqual([t.mailer.workers.size, t.store.mailPending()], [0, 0]);
 
   const [open] = t.store.openAll();
   clock.advance(60_000);
@@ -171,7 +177,7 @@ test('subscriber mail runs apart from the check; manual resolve resets the failu
   await t.service.updateIncident(open.id, { status: 'resolved', message: 'fixed by hand' }, 'ops');
   assert.deepEqual([t.store.incident(open.id)?.closed_at, t.service.get('api').consecutive_failures], [clock.now(), 0], 'resolving by hand starts the streak over');
   for (const r of release.splice(0)) r();
-  await t.service.idle();
+  await t.mailer.idle();
 
   // 30 days back: checks are kept 14 days, so the figure comes from incident durations (the window starts at the monitor's creation at the earliest).
   clock.advance(40 * 86_400_000);
@@ -184,8 +190,9 @@ test('subscriber mail runs apart from the check; manual resolve resets the failu
 
   for (let i = 0; i < 60; i++) t.store.maintInsert({ id: `mw${i}`, title: `w${i}`, message: '', monitors: null, starts_at: now - (i + 2) * 3_600_000, ends_at: now - (i + 1) * 3_600_000, created_by: 'x', created_at: now });
   t.service.createMaintenance({ title: 'now', startsAt: new Date(now - 60_000).toISOString(), endsAt: new Date(now + 3_600_000).toISOString() }, 'x');
-  const lm = t.service.listMaintenance();
-  assert.deepEqual([lm.current.length, lm.past.length, lm.past[0].title, lm.past.every((w) => w.ends_at <= now)], [1, 50, 'w0', true], 'fifty past windows, newest first, no current one among them');
+  const past = t.service.listMaintenance({ state: 'past', limit: 50 });
+  const current = t.service.listMaintenance({ state: 'current' });
+  assert.deepEqual([current.items.length, past.items.length, past.items[0].title, past.items.every((w) => w.ends_at <= now), past.nextCursor !== null], [1, 50, 'w0', true, true], 'fifty past windows, newest first, no current one among them, more behind the cursor');
 
   assert.deepEqual([Checker.portOf(new URL('http://h')), Checker.portOf(new URL('https://h')), Checker.portOf(new URL('http://h:8080'))], [80, 443, 8080]);
 });
