@@ -118,7 +118,8 @@ export class StatusApi {
       try { if (!valid(token(request))) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'bad token'); this.service.unsubscribe(token(request)); } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.'); throw err; }
       return page(reply, 200, 'Unsubscribed', 'You will not get status e-mails any more.');
     });
-    hooks.post('/v1/hooks/webhook-out', async (request, reply) => {
+    // Signed, but every request costs an HMAC: a flood of bad signatures is cut off here.
+    hooks.post('/v1/hooks/webhook-out', { config: { rateLimit: { max: 300, timeWindow: '1 minute' } } }, async (request, reply) => {
       const raw = typeof request.body === 'string' ? request.body : '';
       const r = await this.alerts.receive(raw, /** @type {string|undefined} */ (request.headers['x-webhook-signature']));
       return reply.code(202).send({ received: true, ...r });

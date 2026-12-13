@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 /** @typedef {import('../types.js').MonitorRow} MonitorRow */
 /** @typedef {import('../types.js').CheckRow} CheckRow */
 /** @typedef {import('../types.js').IncidentRow} IncidentRow */
+/** @typedef {import('../types.js').MaintenanceRow} MaintenanceRow */
 
 /** SQLite statements for monitors, checks and incidents. The service owns the rules. */
 export class StatusStore {
@@ -26,6 +27,8 @@ export class StatusStore {
       insertCheck: raw.prepare('INSERT INTO checks (monitor, at, ok, status, latency_ms, error) VALUES (?, ?, ?, ?, ?, ?)'),
       checks: raw.prepare('SELECT * FROM checks WHERE monitor = ? AND seq < ? ORDER BY seq DESC LIMIT ?'),
       window: raw.prepare('SELECT COUNT(*) AS total, SUM(ok) AS ok, AVG(CASE WHEN ok = 1 THEN latency_ms END) AS avg_ms FROM checks WHERE monitor = ? AND at >= ?'),
+      incidentsOverlapping: raw.prepare('SELECT opened_at, closed_at FROM incidents WHERE monitor = ? AND (closed_at IS NULL OR closed_at > ?)'),
+      resetFailures: raw.prepare('UPDATE monitors SET consecutive_failures = 0 WHERE id = ?'),
       pruneChecks: raw.prepare('DELETE FROM checks WHERE at < ?'),
       openOf: raw.prepare('SELECT * FROM incidents WHERE monitor = ? AND closed_at IS NULL'),
       openAll: raw.prepare('SELECT * FROM incidents WHERE closed_at IS NULL ORDER BY opened_at DESC'),
@@ -48,7 +51,7 @@ export class StatusStore {
       maintGet: raw.prepare('SELECT * FROM maintenance WHERE id = ?'),
       maintDelete: raw.prepare('DELETE FROM maintenance WHERE id = ?'),
       maintCurrent: raw.prepare('SELECT * FROM maintenance WHERE ends_at > ? ORDER BY starts_at, id'),
-      maintRecent: raw.prepare('SELECT * FROM maintenance WHERE ends_at > ? ORDER BY starts_at DESC, id LIMIT ?'),
+      maintPast: raw.prepare('SELECT * FROM maintenance WHERE ends_at <= ? AND ends_at > ? ORDER BY ends_at DESC, id LIMIT ?'),
       maintPrune: raw.prepare('DELETE FROM maintenance WHERE ends_at < ?'),
       updInsert: raw.prepare('INSERT INTO incident_updates (incident, at, status, message, by) VALUES (?, ?, ?, ?, ?)'),
       updOf: raw.prepare('SELECT * FROM incident_updates WHERE incident = ? ORDER BY seq'),
@@ -187,8 +190,13 @@ export class StatusStore {
   maintDelete(id) { return Number(this.stmt.maintDelete.run(id).changes) === 1; }
   /** Windows that have not ended yet (active and upcoming). @param {number} now @returns {import('../types.js').MaintenanceRow[]} */
   maintCurrent(now) { return /** @type {any} */ (this.stmt.maintCurrent.all(now)); }
+  /** Windows that ended, newest first. @param {number} now @param {number} since @param {number} limit @returns {MaintenanceRow[]} */
+  maintPast(now, since, limit) { return /** @type {any} */ (this.stmt.maintPast.all(now, since, limit)); }
+  /** Incidents of a monitor open at or after `since`. @param {string} monitor @param {number} since @returns {{ opened_at: number, closed_at: number|null }[]} */
+  incidentsOverlapping(monitor, since) { return /** @type {any} */ (this.stmt.incidentsOverlapping.all(monitor, since)); }
+  /** @param {string} monitor */
+  resetFailures(monitor) { this.stmt.resetFailures.run(monitor); }
   /** @param {number} since @param {number} limit @returns {import('../types.js').MaintenanceRow[]} */
-  maintRecent(since, limit) { return /** @type {any} */ (this.stmt.maintRecent.all(since, limit)); }
   /** @param {number} cutoff */
   maintPrune(cutoff) { return Number(this.stmt.maintPrune.run(cutoff).changes); }
   /** @param {string} incident @param {number} at @param {string} status @param {string} message @param {string} by */

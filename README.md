@@ -31,7 +31,7 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/status`, `/status/summary.json` | none | Public status page and its data |
 | GET | `/metrics` | read | Prometheus text |
 | GET | `/v1/monitors` | read | Monitors with state, last check, 24 h uptime |
-| PUT / GET / DELETE | `/v1/monitors/:id` | admin / read / admin | Create or change; detail with 24 h, 7 d, 30 d uptime and the open incident; delete |
+| PUT / GET / DELETE | `/v1/monitors/:id` | admin / read / admin | Create or change; detail with 24 h, 7 d, 30 d uptime and the open incident; delete. A window longer than `CHECK_RETENTION_DAYS` (30 d by default) is measured from incident durations (`basis: "incidents"`), the others from the checks |
 | POST | `/v1/monitors/:id/check` | admin | Check now |
 | GET | `/v1/monitors/:id/checks` | read | Check history, cursor paging |
 | GET | `/v1/incidents`, `/v1/incidents/:id` | read | Incidents by monitor and state |
@@ -75,7 +75,7 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `DNS_SERVERS` | empty | Resolvers for `dns` monitors, e.g. `1.1.1.1,8.8.8.8`; the system's when empty |
 | `NOTIFY_URL`, `NOTIFY_API_KEY`, `ALERT_EMAILS`, `ALERT_APP_NAME`, `NOTIFY_TIMEOUT_MS` | empty, empty, empty, `atc-web`, `10000` | Alerts (URL and key both or neither; recipients required with them) |
 | `HEARTBEAT_URL`, `HEARTBEAT_INTERVAL_SEC` | empty, `60` | Dead man's switch: this service GETs the URL on an interval (a healthchecks-style monitor on another host alerts when the pings stop) |
-| `ALERT_HOOK_SECRET`, `ALERT_DEDUPE_MIN` | empty, `15` | Signing secret (>= 32 chars) of the webhook-out subscription that delivers `ops.*` events; empty disables the hook. Repeats of one alert inside the window are counted, not mailed again |
+| `ALERT_HOOK_SECRET`, `ALERT_DEDUPE_MIN` | empty, `15` | Signing secret (>= 32 chars) of the webhook-out subscription that delivers `ops.*` events; empty disables the hook. Repeats of one alert inside the window are counted, not mailed again; the hook answers at most 300 requests a minute per address |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/status.db`, –, `16384`, `600` | |
 | `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |

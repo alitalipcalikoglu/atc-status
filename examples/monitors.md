@@ -21,7 +21,7 @@ States: `up` (last check passed), `degraded` (last check failed, below `failThre
 ```bash
 st -X POST $STATUS/v1/monitors/shop/check                 # check now, paused or not
 st "$STATUS/v1/monitors/shop/checks?limit=20"             # newest first, nextCursor pages
-st $STATUS/v1/monitors/shop                               # with uptime over 24h, 7d, 30d and the open incident
+st $STATUS/v1/monitors/shop                               # with uptime over 24h, 7d, 30d and the open incident (30d from incident durations, see `basis`)
 st -X PUT $STATUS/v1/monitors/shop -d '{"paused":true}'
 st -X DELETE $STATUS/v1/monitors/shop                     # 204; checks and incidents go too
 ```

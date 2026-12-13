@@ -77,3 +77,11 @@ test('API: the hook takes the raw signed body without a key; alerts are listed a
   assert.match((await app.inject({ url: '/metrics', headers: bearer(READ_KEY) })).body, /status_alerts_open\{severity="critical"\} 0/);
   assert.equal((await app.inject({ method: 'POST', url: '/v1/alerts/alr_nope/ack', headers: bearer(ADMIN_KEY) })).statusCode, 400);
 });
+
+test('hook: the webhook-out endpoint is rate limited, so a flood of bad signatures is cut off', async (t) => {
+  const { app } = await buildApp({ ALERT_HOOK_SECRET: 's'.repeat(40) });
+  t.after(() => app.close());
+  let last = 0;
+  for (let i = 0; i < 301; i++) last = (await app.inject({ method: 'POST', url: '/v1/hooks/webhook-out', payload: '{}', headers: { 'content-type': 'application/json', 'x-webhook-signature': 't=1,v1=bad' } })).statusCode;
+  assert.equal(last, 429);
+});

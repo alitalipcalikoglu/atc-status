@@ -107,10 +107,15 @@ export class Checker {
     return { ok, status, error };
   }
 
+  /** The port a `tcp` monitor connects to: the URL's own, else the scheme's default. @param {URL} url */
+  static portOf(url) {
+    return Number(url.port) || (url.protocol === 'http:' ? 80 : 443);
+  }
+
   /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {number} timeoutMs @returns {Promise<{ ok: boolean, status: null, error: string|null }>} */
   #tcp(vetted, timeoutMs) {
     return new Promise((resolve) => {
-      const socket = netConnect({ host: vetted.address, port: Number(vetted.url.port) || 443, family: vetted.family });
+      const socket = netConnect({ host: vetted.address, port: Checker.portOf(vetted.url), family: vetted.family });
       const done = (/** @type {string|null} */ error) => { socket.destroy(); resolve({ ok: error === null, status: null, error }); };
       socket.setTimeout(timeoutMs, () => done(`timed out after ${timeoutMs}ms`));
       socket.once('connect', () => done(null));

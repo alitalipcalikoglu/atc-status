@@ -42,11 +42,13 @@ export class StatusService {
     this.stopping = new AbortController();
     /** @type {Map<string, Promise<unknown>>} */
     this.inFlight = new Map();
+    /** @type {Set<Promise<void>>} subscriber mail runs, apart from the checks */
+    this.mailing = new Set();
     /** @type {{ at: number, value: unknown }|null} */
     this.pageCache = null;
   }
 
-  /** Create the `<id>-health` / `<id>-ready` monitors of MONITOR_SEEDS; keep their URLs in step with the env. */
+  /** Create the `<id>-health` / `<id>-ready` monitors of MONITOR_SEEDS; keep their URL and interval in step with the env. */
   seed() {
     const now = this.now();
     for (const s of this.config.seeds) {
@@ -60,8 +62,8 @@ export class StatusService {
             interval_sec: this.config.limits.seedIntervalSec, timeout_ms: StatusService.DEFAULTS.timeoutMs, expect_status: '[200]', fail_threshold: StatusService.DEFAULTS.failThreshold,
             public: 1, paused: 0, origin: 'env', next_at: now, created_by: 'MONITOR_SEEDS', created_at: now, updated_at: now,
           }));
-        } else if (existing.origin === 'env' && existing.url !== url) {
-          this.store.update({ ...existing, url, next_at: now, updated_at: now });
+        } else if (existing.origin === 'env' && (existing.url !== url || existing.interval_sec !== this.config.limits.seedIntervalSec)) {
+          this.store.update({ ...existing, url, interval_sec: this.config.limits.seedIntervalSec, next_at: now, updated_at: now });
         }
       }
     }
@@ -227,7 +229,7 @@ export class StatusService {
   /** Active and upcoming windows, then the most recent past ones. */
   listMaintenance() {
     const now = this.now();
-    return { current: this.store.maintCurrent(now), past: this.store.maintRecent(now - 30 * StatusService.DAY, 50).filter((w) => w.ends_at <= now) };
+    return { current: this.store.maintCurrent(now), past: this.store.maintPast(now, now - 30 * StatusService.DAY, 50) };
   }
 
   /** The active window covering a monitor, if any. @param {string} monitor @param {number} at */
@@ -247,6 +249,8 @@ export class StatusService {
     const now = this.now();
     this.store.addUpdate(id, now, input.status, input.message, by);
     if (input.status === 'resolved' && incident.closed_at === null && this.store.closeIncident(id, now)) {
+      // Resolved by hand: the failure streak starts over, so the next failed check does not reopen an incident at once.
+      this.store.resetFailures(incident.monitor);
       const m = this.store.monitor(incident.monitor);
       if (m) await this.#notify('closed', /** @type {IncidentRow} */ (this.store.incident(id)), m);
     }
@@ -319,9 +323,30 @@ export class StatusService {
     };
   }
 
-  /** Resolves when every running check has finished. */
+  /** Resolves when every running check and subscriber mail run has finished. */
   async idle() {
-    await Promise.allSettled([...this.inFlight.values()]);
+    await Promise.allSettled([...this.inFlight.values(), ...this.mailing]);
+  }
+
+  /** Subscriber mails sent at once. */
+  static MAIL_CONCURRENCY = 4;
+
+  /** @param {'opened'|'closed'} event @param {IncidentRow} incident @param {MonitorRow} m */
+  async #mailSubscribers(event, incident, m) {
+    const subs = this.store.subscribersConfirmed();
+    const notifier = /** @type {NonNullable<typeof this.notifier>} */ (this.notifier);
+    let next = 0;
+    const worker = async () => {
+      while (next < subs.length && !this.stopping.signal.aborted) {
+        const s = subs[next++];
+        try {
+          await notifier.subscriberIncident(event, incident, m, s.email, `${this.config.page.publicUrl}/status/unsubscribe/${s.unsub_token}`, this.config.page.title);
+        } catch (err) {
+          this.logger?.warn({ subscriber: s.id, error: err instanceof Error ? err.message : String(err) }, 'subscriber mail failed');
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(StatusService.MAIL_CONCURRENCY, subs.length) }, worker));
   }
 
   /** @param {MonitorRow} m @returns {'up'|'down'|'degraded'|'unknown'|'paused'|'maintenance'} */
@@ -335,8 +360,17 @@ export class StatusService {
 
   /** Share of successful checks and mean latency over the last `days`. @param {string} id @param {number} days */
   uptime(id, days) {
-    const w = this.store.window(id, this.now() - days * StatusService.DAY);
-    return { checks: w.total, uptime: w.total ? Math.round((w.ok / w.total) * 100_000) / 1_000 : null, avgMs: w.avgMs };
+    const now = this.now();
+    const since = now - days * StatusService.DAY;
+    const w = this.store.window(id, since);
+    if (days <= this.config.limits.checkRetentionDays) return { checks: w.total, uptime: w.total ? Math.round((w.ok / w.total) * 100_000) / 1_000 : null, avgMs: w.avgMs, basis: 'checks' };
+    // Checks older than CHECK_RETENTION_DAYS are gone, so a longer window is measured from incident durations (kept INCIDENT_RETENTION_DAYS).
+    const m = this.store.monitor(id);
+    const start = Math.max(since, m?.created_at ?? since);
+    const span = now - start;
+    let down = 0;
+    for (const i of this.store.incidentsOverlapping(id, start)) down += Math.max(0, Math.min(i.closed_at ?? now, now) - Math.max(i.opened_at, start));
+    return { checks: w.total, uptime: span > 0 ? Math.round((1 - down / span) * 100_000) / 1_000 : null, avgMs: w.avgMs, basis: 'incidents' };
   }
 
   stats() {
@@ -427,14 +461,11 @@ export class StatusService {
       this.store.setNotifyError(incident.id, `${event}: ${message}`);
       this.logger?.warn({ incident: incident.id, error: message }, 'incident alert failed');
     }
-    // Subscribers of the public page hear about public monitors only.
+    // Subscribers of the public page hear about public monitors only. The mail run is not awaited:
+    // with thousands of subscribers it would hold the monitor's check slot for minutes.
     if (m.public !== 1 || !this.subscriptionsEnabled) return;
-    for (const s of this.store.subscribersConfirmed()) {
-      try {
-        await this.notifier.subscriberIncident(event, incident, m, s.email, `${this.config.page.publicUrl}/status/unsubscribe/${s.unsub_token}`, this.config.page.title);
-      } catch (err) {
-        this.logger?.warn({ subscriber: s.id, error: err instanceof Error ? err.message : String(err) }, 'subscriber mail failed');
-      }
-    }
+    /** @type {Promise<void>} */
+    const run = this.#mailSubscribers(event, incident, m).finally(() => this.mailing.delete(run));
+    this.mailing.add(run);
   }
 }

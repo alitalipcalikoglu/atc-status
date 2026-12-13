@@ -6,9 +6,10 @@ import { StatusError } from './errors.js';
 
 /**
  * The platform's alert hub. Services publish `ops.*` events to atc-webhook-out; a seeded
- * subscription delivers them here, signed. Each event becomes an alert (one per type and key
- * while it is open, repeats inside ALERT_DEDUPE_MIN only raise the counter) and the first of a
- * kind is e-mailed to ALERT_EMAILS through atc-notify. Alerts stay open until acknowledged.
+ * subscription delivers them here, signed. Each event becomes an alert; a repeat of the same type
+ * and key while the last one is unacknowledged and inside ALERT_DEDUPE_MIN only raises its counter,
+ * after the window a new alert is raised and mailed again. Alerts are e-mailed to ALERT_EMAILS
+ * through atc-notify and stay open until acknowledged.
  */
 export class AlertService {
   /** Known ops events: severity and a readable title. Anything else under `ops.` is a warning. */

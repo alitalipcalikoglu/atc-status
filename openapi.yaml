@@ -215,7 +215,7 @@ paths:
                   monitor: { $ref: "#/components/schemas/Monitor" }
                   uptime:
                     type: object
-                    additionalProperties: { type: object, properties: { checks: { type: integer }, uptime: { type: [number, "null"] }, avgMs: { type: [integer, "null"] } } }
+                    additionalProperties: { type: object, properties: { checks: { type: integer }, uptime: { type: [number, "null"] }, avgMs: { type: [integer, "null"] }, basis: { type: string, enum: [checks, incidents], description: "`checks` for a window within CHECK_RETENTION_DAYS; a longer window (30d by default) is measured from incident durations, so brief failures below failThreshold do not count" } } }
                   openIncident: { oneOf: [{ $ref: "#/components/schemas/Incident" }, { type: "null" }] }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }

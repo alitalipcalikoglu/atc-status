@@ -17,10 +17,11 @@ test('seed: health and ready monitors per MONITOR_SEEDS entry, idempotent, URL f
     ['atc-media-health', 'http://127.0.0.1:3003/health', 'env', 1, 30], ['atc-media-ready', 'http://127.0.0.1:3003/ready', 'env', 1, 30],
   ]);
   t.service.put('atc-auth-health', { name: 'Auth', paused: true }, 'console');
-  const moved = testService({ MONITOR_SEEDS: 'atc-auth=http://10.0.0.5:3002' });
+  const moved = testService({ MONITOR_SEEDS: 'atc-auth=http://10.0.0.5:3002', SEED_INTERVAL_SEC: '45' });
   moved.store.insert(/** @type {any} */ ({ ...t.store.monitor('atc-auth-health') }));
   moved.service.seed();
   assert.deepEqual([moved.store.monitor('atc-auth-health')?.url, moved.store.monitor('atc-auth-health')?.name, moved.store.monitor('atc-auth-health')?.paused], ['http://10.0.0.5:3002/health', 'Auth', 1], 'the URL follows the env, edits stay');
+  assert.equal(moved.store.monitor('atc-auth-health')?.interval_sec, 45, 'SEED_INTERVAL_SEC follows the env too');
   assert.throws(() => t.service.put('atc-auth-ready', { url: 'https://example.com/x' }, 'console'), code('INVALID_ARGUMENT'));
   assert.throws(() => t.service.delete('atc-auth-ready'), code('INVALID_STATE'));
 });
@@ -139,4 +140,52 @@ test('checker: real HTTP, expected statuses, no redirects, timeout, SSRF guard f
   assert.match(String(blocked.error), /scheme|not allowed|non-public/);
   const allowed = new Checker({ guard: new NetGuard({ allowHttp: true, allowPrivate: true, allowedHosts: ['127.0.0.1'] }) });
   assert.equal((await allowed.check(m('/ok', { origin: 'api' }))).ok, true);
+});
+
+test('subscriber mail runs apart from the check; manual resolve resets the failure streak; 30d uptime from incidents; past windows; tcp port', async () => {
+  const clock = manualClock();
+  /** @type {string[]} */ const links = [];
+  /** @type {string[]} */ const mailed = [];
+  /** @type {(() => void)[]} */ const release = [];
+  const notifier = {
+    incident: async () => {},
+    subscriberConfirm: async (/** @type {string} */ _to, /** @type {string} */ link) => { links.push(link); },
+    subscriberIncident: (/** @type {string} */ ev, /** @type {any} */ _i, /** @type {any} */ _m, /** @type {string} */ to) => new Promise((r) => { mailed.push(`${ev}:${to}`); release.push(() => r(undefined)); }),
+  };
+  const t = testService({ STATUS_PUBLIC_URL: 'https://status.example.test', CHECK_RETENTION_DAYS: '14' }, { now: clock.now, notifier });
+  for (const e of ['a@x.io', 'b@x.io', 'c@x.io']) { await t.service.subscribe(e); t.service.confirmSubscriber(/** @type {string} */ (links.at(-1)?.split('/').pop())); clock.advance(1_000); }
+  t.service.put('api', { url: 'https://api.example.com/health', failThreshold: 1, public: true }, 'x');
+  t.checker.results.set('https://api.example.com/health', [FAIL, FAIL, OK]);
+  const started = Date.now();
+  await t.service.checkNow('api');
+  assert.ok(Date.now() - started < 1_000 && t.store.openAll().length === 1, 'the check settled while the mails are still pending');
+  assert.deepEqual([mailed.length, t.service.mailing.size], [3, 1], 'all three subscribers in flight (within MAIL_CONCURRENCY), one run tracked');
+  for (const r of release.splice(0)) r();
+  await t.service.idle();
+  assert.equal(t.service.mailing.size, 0);
+
+  const [open] = t.store.openAll();
+  clock.advance(60_000);
+  await t.service.checkNow('api');
+  assert.equal(t.service.get('api').consecutive_failures, 2);
+  await t.service.updateIncident(open.id, { status: 'resolved', message: 'fixed by hand' }, 'ops');
+  assert.deepEqual([t.store.incident(open.id)?.closed_at, t.service.get('api').consecutive_failures], [clock.now(), 0], 'resolving by hand starts the streak over');
+  for (const r of release.splice(0)) r();
+  await t.service.idle();
+
+  // 30 days back: checks are kept 14 days, so the figure comes from incident durations (the window starts at the monitor's creation at the earliest).
+  clock.advance(40 * 86_400_000);
+  const now = clock.now();
+  t.store.openIncident('inc_old', 'api', now - 20 * 86_400_000, 'down', 1);
+  t.store.closeIncident('inc_old', now - 20 * 86_400_000 + 7_200_000);
+  const u30 = t.service.uptime('api', 30);
+  assert.deepEqual([u30.basis, u30.uptime], ['incidents', Math.round((1 - 7_200_000 / (30 * 86_400_000)) * 100_000) / 1_000], 'the two-hour incident; the resolved one is older than the window');
+  assert.equal(t.service.uptime('api', 7).basis, 'checks');
+
+  for (let i = 0; i < 60; i++) t.store.maintInsert({ id: `mw${i}`, title: `w${i}`, message: '', monitors: null, starts_at: now - (i + 2) * 3_600_000, ends_at: now - (i + 1) * 3_600_000, created_by: 'x', created_at: now });
+  t.service.createMaintenance({ title: 'now', startsAt: new Date(now - 60_000).toISOString(), endsAt: new Date(now + 3_600_000).toISOString() }, 'x');
+  const lm = t.service.listMaintenance();
+  assert.deepEqual([lm.current.length, lm.past.length, lm.past[0].title, lm.past.every((w) => w.ends_at <= now)], [1, 50, 'w0', true], 'fifty past windows, newest first, no current one among them');
+
+  assert.deepEqual([Checker.portOf(new URL('http://h')), Checker.portOf(new URL('https://h')), Checker.portOf(new URL('http://h:8080'))], [80, 443, 8080]);
 });
