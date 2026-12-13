@@ -3,9 +3,14 @@ import { StatusError } from '../domain/errors.js';
 
 /** @typedef {import('../types.js').ApiKey} ApiKey */
 
-/** Bearer API keys with two roles: `read` sees monitors, checks and incidents; `admin` also changes monitors. */
+/**
+ * Bearer API keys with the platform roles: `read` sees monitors, checks, incidents and alerts; `write` (and
+ * `readwrite`) also creates and changes monitors, checks now, posts incident updates, plans maintenance and
+ * acknowledges alerts; `admin` alone deletes monitors and windows and sees or removes subscribers (addresses).
+ * The guard runs as `preValidation`, so a key without the role gets 403 before the body is validated.
+ */
 export class ApiKeyAuth {
-  static GRANTS = Object.freeze({ read: ['read', 'admin'], admin: ['admin'] });
+  static GRANTS = CoreApiKeyAuth.GRANTS;
 
   /** @param {ApiKey[]} apiKeys */
   constructor(apiKeys) {
@@ -16,7 +21,7 @@ export class ApiKeyAuth {
     return this.core.hook;
   }
 
-  /** @param {'read'|'admin'} need */
+  /** @param {'read'|'write'|'admin'} need */
   static require(need) {
     return CoreApiKeyAuth.require(need, {
       roleOf: (request) => /** @type {any} */ (request).apiKey?.role,

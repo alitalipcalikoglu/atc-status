@@ -14,12 +14,14 @@ dependencies: an unreachable target is a failed check, never a failed service.
 ## Persistence
 SQLite at `DB_PATH` (`./data/status.db`; Docker `/data/status.db`), WAL. Tables: `monitors`,
 `checks` (kept `CHECK_RETENTION_DAYS`), `incidents` (closed ones kept `INCIDENT_RETENTION_DAYS`;
-a partial unique index allows one open incident per monitor). Migrations by `user_version`,
-snapshot before upgrading, no down migrations.
+a partial unique index allows one open incident per monitor), `alerts`, `maintenance`, `incident_updates`,
+`subscribers`. Migrations: 2 so far (v1 all tables, v2 the subscriber notification columns), by
+`user_version`, snapshot before upgrading, no down migrations.
 
 ## Health / readiness
 `/health` no I/O. `/ready` database ping cached 10 s; the body names the monitor count, checker
-state and whether alerts are enabled.
+state and whether alerts are enabled. A failure answers `503 { status: 'unavailable', error: 'a dependency
+is not ready' }` and logs the cause (never returned: the route needs no credentials).
 
 ## Graceful shutdown
 `SIGTERM`: no new checks, HTTP drains, running checks finish (each bounded by its timeout), audit

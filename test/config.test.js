@@ -16,7 +16,12 @@ test('Config: defaults, roles, seeds, notify', () => {
 test('Config: rejects bad input', () => {
   const bad = (/** @type {Record<string,string>} */ o, /** @type {RegExp} */ re) => assert.throws(() => Config.fromEnv(testEnv(o)), (e) => e instanceof ConfigError && re.test(e.message));
   bad({ STATUS_API_KEYS: '' }, /STATUS_API_KEYS is required/);
-  bad({ STATUS_API_KEYS: `a:${'a'.repeat(40)}:write` }, /must be read or admin/);
+  bad({ STATUS_API_KEYS: `a:${'a'.repeat(40)}:owner` }, /must be one of/);
+  assert.equal(Config.fromEnv(testEnv({ STATUS_API_KEYS: `a:${'a'.repeat(40)}` })).apiKeys[0].role, 'readwrite', 'the platform default role');
+  bad({ PORT: '0', ALLOW_EPHEMERAL_PORT: '' }, /ALLOW_EPHEMERAL_PORT/);
+  bad({ NOTIFY_URL: 'http://n', NOTIFY_API_KEY: 'n'.repeat(40), ALERT_EMAILS: 'ops@example.com', ALLOW_INSECURE_URLS: '' }, /ALLOW_INSECURE_URLS/);
+  bad({ STATUS_PUBLIC_URL: 'http://status.local', ALLOW_INSECURE_URLS: '' }, /ALLOW_INSECURE_URLS/);
+  bad({ HEARTBEAT_URL: 'http://hc.local/ping', ALLOW_INSECURE_URLS: '' }, /ALLOW_INSECURE_URLS/);
   bad({ MONITOR_SEEDS: 'Auth=http://x' }, /lowercase id/);
   bad({ MONITOR_SEEDS: 'a=ftp://x' }, /http\(s\) base URL/);
   bad({ MONITOR_SEEDS: 'a=http://u:p@x' }, /without credentials/);

@@ -31,16 +31,16 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/status`, `/status/summary.json` | none | Public status page and its data |
 | GET | `/metrics` | read | Prometheus text |
 | GET | `/v1/monitors` | read | Monitors with state, last check, 24 h uptime |
-| PUT / GET / DELETE | `/v1/monitors/:id` | admin / read / admin | Create or change; detail with 24 h, 7 d, 30 d uptime and the open incident; delete. A window longer than `CHECK_RETENTION_DAYS` (30 d by default) is measured from incident durations (`basis: "incidents"`), the others from the checks |
-| POST | `/v1/monitors/:id/check` | admin | Check now |
+| PUT / GET / DELETE | `/v1/monitors/:id` | write / read / admin | Create or change; detail with 24 h, 7 d, 30 d uptime and the open incident; delete. A window longer than `CHECK_RETENTION_DAYS` (30 d by default) is measured from incident durations (`basis: "incidents"`), the others from the checks |
+| POST | `/v1/monitors/:id/check` | write | Check now |
 | GET | `/v1/monitors/:id/checks` | read | Check history, cursor paging |
 | GET | `/v1/incidents`, `/v1/incidents/:id` | read | Incidents by monitor and state |
 | GET / POST | `/v1/ping/:id/:token` | token | Heartbeat of a monitored job |
 | POST | `/v1/hooks/webhook-out` | signature | atc-webhook-out delivery; `ops.*` events become alerts |
 | GET | `/v1/alerts` | read | Operational alerts by state |
-| POST | `/v1/alerts/:id/ack` | admin | Acknowledge an alert |
-| POST | `/v1/incidents/:id/updates` | admin | Written update (`investigating`, `identified`, `monitoring`, `resolved`); `resolved` closes an open incident |
-| GET / POST | `/v1/maintenance` | read / admin | Maintenance windows; plan one |
+| POST | `/v1/alerts/:id/ack` | write | Acknowledge an alert |
+| POST | `/v1/incidents/:id/updates` | write | Written update (`investigating`, `identified`, `monitoring`, `resolved`); `resolved` closes an open incident |
+| GET / POST | `/v1/maintenance` | read / write | Maintenance windows as `{ current, past }` (a documented exception to `{ items, nextCursor }`: two short bounded lists, not a page); plan one |
 | DELETE | `/v1/maintenance/:id` | admin | End or cancel a window |
 | GET | `/v1/subscribers` | admin | Status page subscribers (`limit`, `cursor`) and totals |
 | DELETE | `/v1/subscribers/:id` | admin | Remove a subscriber |
@@ -48,11 +48,11 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET / POST | `/status/subscribe/:token`, `/status/unsubscribe/:token` | link | Confirm; leave the list (GET shows a button, POST acts) |
 | GET | `/v1/stats` | read | Monitors by state, open and recent incidents |
 
-Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `TARGET_NOT_ALLOWED` (400), `FORBIDDEN` (403), `MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`, `ALERT_NOT_FOUND`, `HOOK_DISABLED` (404), `INVALID_SIGNATURE` (401), `INVALID_STATE`, `LIMIT_EXCEEDED` (409), `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
+Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `TARGET_NOT_ALLOWED` (400); `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`, `ALERT_NOT_FOUND`, `MAINTENANCE_NOT_FOUND`, `SUBSCRIBER_NOT_FOUND`, `NOT_FOUND` (404); `INVALID_STATE`, `LIMIT_EXCEEDED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED` (429); `HOOK_DISABLED`, `SUBSCRIPTIONS_DISABLED` (503). Full contract: [openapi.yaml](openapi.yaml).
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Monitors are a complete list (`nextCursor: null`); incidents, alerts and subscribers page newest first. Incidents, alerts, maintenance windows and subscribers have `<prefix>_<time><random>` ids (the platform's one id format); monitor ids are natural keys.
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Monitors are a complete list (`nextCursor: null`); `GET /v1/maintenance` answers `{ current, past }` (documented exception); incidents, alerts and subscribers page newest first. Incidents, alerts, maintenance windows and subscribers have `<prefix>_<time><random>` ids (the platform's one id format); monitor ids are natural keys.
 - Incident updates, maintenance creation and alert acks honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`. Monitor PUT is never cached because it can return a ping token.
 
 ## Examples
@@ -64,7 +64,7 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT`, `HOST` | `3018`, `0.0.0.0` | Listen address |
-| `STATUS_API_KEYS` | required | `id:secret:role`; role `read` or `admin` |
+| `STATUS_API_KEYS` | required | `id:secret[:role]`; the platform roles `read`, `write`, `readwrite` (default), `admin`: `write` creates and changes monitors, checks now, posts updates, plans maintenance and acknowledges alerts; `admin` alone deletes and handles subscribers. A key without the role gets `403 FORBIDDEN` before the body is validated |
 | `MONITOR_SEEDS`, `SEED_INTERVAL_SEC` | empty, `60` | `id=baseUrl,…` → `<id>-health` and `<id>-ready` monitors |
 | `TARGET_ALLOW_HTTP`, `TARGET_ALLOW_PRIVATE`, `TARGET_ALLOWED_HOSTS` | `false`, `false`, empty | SSRF guard for API monitors |
 | `MAX_MONITORS`, `MAX_CONCURRENT`, `TICK_MS` | `500`, `8`, `1000` | |
@@ -80,6 +80,12 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
+
+## Breaking changes
+
+- 1.34: API keys use the platform roles `read`, `write`, `readwrite` (default when the role is omitted; a key without a role was rejected before) and `admin`. Creating and changing monitors, checking now, incident updates, planning maintenance and acknowledging alerts now need `write`; deleting and the subscriber routes still need `admin`. Existing `read` and `admin` keys keep working unchanged.
+- 1.34: `/v1/hooks/webhook-out` verifies atc-webhook-out's `v2` signature, which covers the method, the request path and the body; `v1` deliveries (webhook-out before 1.34) are refused with `401 INVALID_SIGNATURE` (was 400). A disabled hook answers `503 HOOK_DISABLED` (documented as 404 before; the code always answered 503).
+- 1.34: `STATUS_PUBLIC_URL`, `HEARTBEAT_URL` and `NOTIFY_URL` must be `https`; set `ALLOW_INSECURE_URLS=true` for a local `http` install. Monitor targets (`MONITOR_SEEDS`, `PUT /v1/monitors/:id`) are the things being watched and keep accepting `http`. `PORT=0` is refused unless `ALLOW_EPHEMERAL_PORT=true` (tests only).
 
 ## Security notes
 

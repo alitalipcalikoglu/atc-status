@@ -12,7 +12,9 @@ info:
 
 
     Auth: `Authorization: Bearer <api-key>` on every `/v1/*` and `/metrics` route. Roles: `read`
-    (monitors, checks, incidents, stats) and `admin` (also create, change, check now, delete).
+    (monitors, checks, incidents, alerts, stats), `write` or `readwrite` (also create and change monitors, check
+    now, post incident updates, plan maintenance, acknowledge alerts) and `admin` (also delete monitors and windows,
+    see and remove subscribers).
     `/status` and `/status/summary.json` are public and show public monitors only, without URLs or
     error texts.
 servers:
@@ -185,7 +187,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/MonitorParam" }]
     put:
       operationId: atc-status.monitors.upsert
-      summary: Create a monitor or change it (admin)
+      summary: Create a monitor or change it (write)
       description: Omitted fields keep their value (defaults on create - GET, every 60 s, 5 s timeout, expect 200, 2 failures, not public). `url` is required on create; the URL of a seeded monitor cannot be changed. A new monitor, a new URL or interval, or unpausing checks at once.
       tags: [monitors]
       requestBody:
@@ -236,7 +238,7 @@ paths:
     parameters: [{ $ref: "#/components/parameters/MonitorParam" }]
     post:
       operationId: atc-status.monitors.check
-      summary: Check a monitor now (admin)
+      summary: Check a monitor now (write)
       description: Runs one check (paused or not), records it and applies the incident rules like a scheduled check.
       tags: [monitors]
       responses:
@@ -312,7 +314,7 @@ paths:
       operationId: atc-status.incidents.addUpdate
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
-      summary: Post a written update on an incident (admin)
+      summary: Post a written update on an incident (write)
       description: Shown on the public page under the incident. `resolved` on an open incident closes it (and sends the closing alert).
       tags: [incidents]
       requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, required: [status, message], properties: { status: { type: string, enum: [investigating, identified, monitoring, resolved] }, message: { type: string, minLength: 1, maxLength: 2000 } } } } } }
@@ -326,7 +328,7 @@ paths:
   /v1/maintenance:
     get:
       operationId: atc-status.maintenance.list
-      summary: Maintenance windows (active and planned; past 30 days)
+      summary: "Maintenance windows: `{ current, past }` (active and planned; past 30 days), a documented exception to `{ items, nextCursor }`"
       tags: [maintenance]
       responses:
         "200": { description: Windows., content: { application/json: { schema: { type: object, required: [current, past], properties: { current: { type: array, items: { $ref: "#/components/schemas/Maintenance" } }, past: { type: array, items: { $ref: "#/components/schemas/Maintenance" } } } } } } }
@@ -336,7 +338,7 @@ paths:
       operationId: atc-status.maintenance.create
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
-      summary: Plan a maintenance window (admin)
+      summary: Plan a maintenance window (write)
       description: While active, failures of the listed monitors (all when `monitors` is empty or null) open no incident and send no alert; the public page shows the window and those monitors as in maintenance. At most 30 days long.
       tags: [maintenance]
       requestBody:
@@ -468,7 +470,7 @@ paths:
   /v1/hooks/webhook-out:
     post:
       operationId: atc-status.hooks.webhook-out
-      summary: Receive a signed webhook-out delivery; ops.* events become alerts (no API key, HMAC signature)
+      summary: Receive a signed webhook-out delivery; ops.* events become alerts (no API key; HMAC `v2` signature over method, path and body)
       tags: [alerts]
       security: []
       parameters:
@@ -483,8 +485,8 @@ paths:
           description: Accepted.
           content: { application/json: { schema: { type: object, required: [outcome, id], properties: { outcome: { type: string, enum: [alerted, repeated, ignored] }, id: { type: [string, "null"] } } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: The signature does not match or the timestamp is stale. }
-        "404": { description: The hook is disabled (no ALERT_HOOK_SECRET). }
+        "401": { description: "`INVALID_SIGNATURE`: missing, not matching the method, path and body, or stale.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "503": { description: "`HOOK_DISABLED`: no ALERT_HOOK_SECRET.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
 
   /v1/alerts:
     get:
@@ -511,7 +513,7 @@ paths:
       operationId: atc-status.alerts.ack
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
-      summary: Acknowledge an alert (admin)
+      summary: Acknowledge an alert (write)
       tags: [alerts]
       responses:
         "200": { description: The acknowledged alert., content: { application/json: { schema: { type: object, required: [alert], properties: { alert: { $ref: "#/components/schemas/Alert" } } } } } }
@@ -574,7 +576,7 @@ components:
     ApiKeyAuth:
       type: http
       scheme: bearer
-      description: "`STATUS_API_KEYS=id:secret:role`; role `read` or `admin`."
+      description: "`STATUS_API_KEYS=id:secret[:role]`; the platform roles `read`, `write`, `readwrite` (default), `admin`."
   parameters:
     IdempotencyKeyHeader:
       name: Idempotency-Key
@@ -591,7 +593,24 @@ components:
     Conflict: { description: "`INVALID_STATE` or `LIMIT_EXCEEDED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     MonitorSet: { description: Created (201) or updated (200)., content: { application/json: { schema: { type: object, required: [created, monitor], properties: { created: { type: boolean }, monitor: { $ref: "#/components/schemas/Monitor" }, pingToken: { type: string, description: "Heartbeat monitors on create or rotateToken, once." }, pingPath: { type: string, description: "`/v1/ping/{id}/{token}` for the same cases." } } } } } }
   schemas:
-    ErrorEnvelope: { type: object, required: [error], properties: { error: { type: object, required: [code, message], properties: { code: { type: string }, message: { type: string }, details: {} } } } }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: >-
+                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `TARGET_NOT_ALLOWED` (400);
+                `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `MONITOR_NOT_FOUND`, `INCIDENT_NOT_FOUND`,
+                `ALERT_NOT_FOUND`, `MAINTENANCE_NOT_FOUND`, `SUBSCRIBER_NOT_FOUND`, `NOT_FOUND` (unknown route, 404);
+                `INVALID_STATE`, `LIMIT_EXCEEDED`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED`
+                (429); `HOOK_DISABLED` (no `ALERT_HOOK_SECRET`), `SUBSCRIPTIONS_DISABLED` (503).
+            message: { type: string }
+            details: {}
     State: { type: string, enum: [up, down, degraded, unknown, paused, maintenance], description: "`down` = open incident; `degraded` = last check failed, below the threshold; `maintenance` = inside an active maintenance window." }
     MonitorSettings:
       type: object

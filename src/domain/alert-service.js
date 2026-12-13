@@ -40,14 +40,16 @@ export class AlertService {
   }
 
   /**
-   * Verify a webhook-out delivery and raise an alert for an `ops.*` event.
+   * Verify a webhook-out delivery (`v2` tags over the method, the request path and the raw body) and raise an
+   * alert for an `ops.*` event.
    * @param {string} raw @param {string|undefined} signature
+   * @param {{ method: string, path: string }} scope The request's method and path with its query string.
    * @returns {Promise<{ outcome: 'alerted'|'repeated'|'ignored', id: string|null }>}
    */
-  async receive(raw, signature) {
+  async receive(raw, signature, scope) {
     const secret = this.config.alertHookSecret;
     if (!secret) throw new StatusError('HOOK_DISABLED', 'ALERT_HOOK_SECRET is not set; the alert hook is disabled');
-    if (!signature || !Signer.verify([secret], raw, signature, { now: this.now() })) throw new StatusError('INVALID_SIGNATURE', 'signature does not match');
+    if (!signature || !Signer.verify([secret], raw, signature, { now: this.now(), scope })) throw new StatusError('INVALID_SIGNATURE', 'signature does not match');
     /** @type {any} */
     let event;
     try { event = JSON.parse(raw); } catch { throw new StatusError('INVALID_ARGUMENT', 'body is not JSON'); }

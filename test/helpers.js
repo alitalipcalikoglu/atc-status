@@ -14,7 +14,7 @@ export const READ_KEY = 'r'.repeat(40);
 
 /** @param {Record<string, string>} [overrides] */
 export function testEnv(overrides = {}) {
-  return { PORT: '0', LOG_LEVEL: 'silent', DB_PATH: ':memory:', STATUS_API_KEYS: `console:${ADMIN_KEY}:admin,dash:${READ_KEY}:read`, STATUS_PAGE_CACHE_SEC: '0', ...overrides };
+  return { PORT: '0', ALLOW_EPHEMERAL_PORT: 'true', ALLOW_INSECURE_URLS: 'true', LOG_LEVEL: 'silent', DB_PATH: ':memory:', STATUS_API_KEYS: `console:${ADMIN_KEY}:admin,dash:${READ_KEY}:read`, STATUS_PAGE_CACHE_SEC: '0', ...overrides };
 }
 
 /** A clock tests move by hand. */

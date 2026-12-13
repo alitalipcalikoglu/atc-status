@@ -29,6 +29,6 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN" "$STATUS/v1/alerts/alr_.../ack
 After an acknowledgement the next event of that kind is a new alert and mails again.
 
 Pitfalls:
-- A bad or stale signature (older than 5 minutes) answers 401; with no `ALERT_HOOK_SECRET` the hook answers 404.
+- The signature is atc-webhook-out's `v2` tag over `POST`, `/v1/hooks/webhook-out` and the raw body (see atc-webhook-out's `examples/receiving.md` for the algorithm); a missing, bad or stale one (older than 5 minutes) answers `401 INVALID_SIGNATURE`; with no `ALERT_HOOK_SECRET` the hook answers `503 HOOK_DISABLED`.
 - A failed e-mail keeps the alert and records `notifyError`; it is not retried.
 - Acknowledging does not stop the producer; fix the cause.

@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTarget } from '@atc-web/atc-service-core/config';
 import { EventPublisher } from './events/event-publisher.js';
 
@@ -39,12 +40,13 @@ export class Config {
     Object.freeze(this);
   }
 
-  /** Where the public status page is reachable; links in subscriber mails point here. @param {string} v */
-  static #publicUrl(v) {
-    if (!v) return null;
-    const u = v.replace(/\/+$/, '');
-    if (!/^https?:\/\/[^\s]+$/.test(u)) throw new ConfigError('STATUS_PUBLIC_URL must be an absolute http(s) URL');
-    return u;
+  /**
+   * Where the public status page is reachable; links in subscriber mails point here. https only; http needs
+   * `ALLOW_INSECURE_URLS=true` (a local install).
+   * @param {EnvReader} r
+   */
+  static #publicUrl(r) {
+    return r.url('STATUS_PUBLIC_URL') || null;
   }
 
   /** @param {NodeJS.ProcessEnv} [env] @returns {Config} */
@@ -54,7 +56,7 @@ export class Config {
     const keyPath = r.optional('TLS_KEY_PATH');
     if (Boolean(certPath) !== Boolean(keyPath)) throw new ConfigError('TLS_CERT_PATH and TLS_KEY_PATH must be set together');
     return new Config({
-      port: r.integer('PORT', 3018, { min: 0, max: 65535 }),
+      port: r.port('PORT', 3018),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -83,7 +85,7 @@ export class Config {
       page: {
         title: r.optional('STATUS_PAGE_TITLE') || 'Service status',
         cacheSec: r.integer('STATUS_PAGE_CACHE_SEC', 15, { min: 0, max: 3_600 }),
-        publicUrl: Config.#publicUrl(r.optional('STATUS_PUBLIC_URL')),
+        publicUrl: Config.#publicUrl(r),
         maxSubscribers: r.integer('MAX_SUBSCRIBERS', 2_000, { min: 0, max: 100_000 }),
       },
       dnsServers: r.list('DNS_SERVERS'),
@@ -114,19 +116,17 @@ export class Config {
 
   /** `HEARTBEAT_URL`: pinged every `HEARTBEAT_INTERVAL_SEC` as a dead man's switch; empty = off. @param {EnvReader} r */
   static #parseHeartbeat(r) {
-    const url = r.optional('HEARTBEAT_URL');
+    const url = r.url('HEARTBEAT_URL'); // https only, http with ALLOW_INSECURE_URLS=true (a local install)
     if (!url) return null;
-    if (!/^https?:\/\/[^\s]+$/.test(url)) throw new ConfigError('HEARTBEAT_URL must be an absolute http(s) URL');
     return { url, intervalSec: r.integer('HEARTBEAT_INTERVAL_SEC', 60, { min: 10, max: 86_400 }) };
   }
 
   /** @param {EnvReader} r */
   static #parseNotify(r) {
-    const url = r.optional('NOTIFY_URL').replace(/\/+$/, '');
+    const url = r.url('NOTIFY_URL'); // https only, http with ALLOW_INSECURE_URLS=true (a local install)
     const apiKey = r.optional('NOTIFY_API_KEY');
     if (!url && !apiKey) return null;
     if (!url || !apiKey) throw new ConfigError('NOTIFY_URL and NOTIFY_API_KEY must be set together');
-    if (!/^https?:\/\/[^\s]+$/.test(url)) throw new ConfigError('NOTIFY_URL must be an absolute http(s) URL');
     const to = r.list('ALERT_EMAILS');
     if (!to.length) throw new ConfigError('ALERT_EMAILS is required when NOTIFY_URL is set');
     // atc-notify accepts at most 10 recipients per message; more would make every alert fail with a 400.
@@ -144,7 +144,7 @@ export class Config {
 
   /** `id:secret:role`, role `read` or `admin`. @param {string} raw @returns {ApiKey[]} */
   static #parseApiKeys(raw) {
-    return parseApiKeys(raw, 'STATUS_API_KEYS', { roles: ['read', 'admin'], minSecretLength: Config.MIN_SECRET_LENGTH, roleErrorMessage: () => 'must be read or admin' })
+    return parseApiKeys(raw, 'STATUS_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], minSecretLength: Config.MIN_SECRET_LENGTH })
       .map(({ id, secret, role }) => ({ id, secret, role: /** @type {KeyRole} */ (role) }));
   }
 }

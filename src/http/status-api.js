@@ -121,7 +121,7 @@ export class StatusApi {
     // Signed, but every request costs an HMAC: a flood of bad signatures is cut off here.
     hooks.post('/v1/hooks/webhook-out', { config: { rateLimit: { max: 300, timeWindow: '1 minute' } } }, async (request, reply) => {
       const raw = typeof request.body === 'string' ? request.body : '';
-      const r = await this.alerts.receive(raw, /** @type {string|undefined} */ (request.headers['x-webhook-signature']));
+      const r = await this.alerts.receive(raw, /** @type {string|undefined} */ (request.headers['x-webhook-signature']), { method: request.method, path: request.url });
       return reply.code(202).send({ received: true, ...r });
     });
   }
@@ -158,14 +158,15 @@ export class StatusApi {
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
     });
     const s = this.service;
-    const read = { preHandler: ApiKeyAuth.require('read') };
-    const admin = { preHandler: ApiKeyAuth.require('admin') };
+    const read = { preValidation: ApiKeyAuth.require('read') };
+    const write = { preValidation: ApiKeyAuth.require('write') };
+    const admin = { preValidation: ApiKeyAuth.require('admin') };
     const mid = (/** @type {FastifyRequest} */ r) => /** @type {{ id: string }} */ (r.params).id;
     const target = (/** @type {FastifyRequest} */ r) => ({ type: 'monitor', id: mid(r) });
 
     api.get('/monitors', read, async () => ({ items: s.list().map((m) => Views.monitor(m, s)), nextCursor: null }));
 
-    api.put('/monitors/:id', { config: { audit: AuditClient.route('atc-status.monitor.upsert', target, (r, b) => ({ created: b?.created, settings: r.body })) }, ...admin, schema: { params: Schemas.monitorParams, body: Schemas.putMonitor } }, async (request, reply) => {
+    api.put('/monitors/:id', { config: { audit: AuditClient.route('atc-status.monitor.upsert', target, (r, b) => ({ created: b?.created, settings: r.body })) }, ...write, schema: { params: Schemas.monitorParams, body: Schemas.putMonitor } }, async (request, reply) => {
       const { monitor, created, pingToken } = s.put(mid(request), /** @type {any} */ (request.body ?? {}), request.apiKey.id);
       return reply.code(created ? 201 : 200).send({ created, monitor: Views.monitor(monitor, s), ...(pingToken ? { pingToken, pingPath: `/v1/ping/${monitor.id}/${pingToken}` } : {}) });
     });
@@ -181,7 +182,7 @@ export class StatusApi {
       return reply.code(204).send();
     });
 
-    api.post('/monitors/:id/check', { ...admin, schema: { params: Schemas.monitorParams } }, async (request) => {
+    api.post('/monitors/:id/check', { ...write, schema: { params: Schemas.monitorParams } }, async (request) => {
       const { result, monitor } = await s.checkNow(mid(request));
       return { check: { ok: result.ok, status: result.status, latencyMs: result.latencyMs, error: result.error }, monitor: Views.monitor(monitor, s) };
     });
@@ -211,14 +212,14 @@ export class StatusApi {
       return { incident: Views.incident(i, s.now()), updates: s.store.updates(i.id).map(Views.update) };
     });
 
-    api.post('/incidents/:id/updates', { config: { idempotent: true, audit: AuditClient.route('atc-status.incident.update', (r) => ({ type: 'incident', id: mid(r) }), (r) => ({ status: /** @type {any} */ (r.body).status })) }, ...admin, schema: { params: Schemas.incidentParams, body: Schemas.incidentUpdate } }, async (request, reply) => {
+    api.post('/incidents/:id/updates', { config: { idempotent: true, audit: AuditClient.route('atc-status.incident.update', (r) => ({ type: 'incident', id: mid(r) }), (r) => ({ status: /** @type {any} */ (r.body).status })) }, ...write, schema: { params: Schemas.incidentParams, body: Schemas.incidentUpdate } }, async (request, reply) => {
       const r = await s.updateIncident(mid(request), /** @type {any} */ (request.body), request.apiKey.id);
       return reply.code(201).send({ incident: Views.incident(r.incident, s.now()), updates: r.updates.map(Views.update) });
     });
 
     // ---- maintenance windows
     api.get('/maintenance', read, async () => { const r = s.listMaintenance(); const now = s.now(); return { current: r.current.map((w) => Views.maintenance(w, now)), past: r.past.map((w) => Views.maintenance(w, now)) }; });
-    api.post('/maintenance', { config: { idempotent: true, audit: AuditClient.route('atc-status.maintenance.create', (_r, b) => ({ type: 'maintenance', id: b?.maintenance?.id ?? '' }), (r) => ({ startsAt: /** @type {any} */ (r.body).startsAt, endsAt: /** @type {any} */ (r.body).endsAt })) }, ...admin, schema: { body: Schemas.createMaintenance } }, async (request, reply) => reply.code(201).send({ maintenance: Views.maintenance(s.createMaintenance(/** @type {any} */ (request.body), request.apiKey.id), s.now()) }));
+    api.post('/maintenance', { config: { idempotent: true, audit: AuditClient.route('atc-status.maintenance.create', (_r, b) => ({ type: 'maintenance', id: b?.maintenance?.id ?? '' }), (r) => ({ startsAt: /** @type {any} */ (r.body).startsAt, endsAt: /** @type {any} */ (r.body).endsAt })) }, ...write, schema: { body: Schemas.createMaintenance } }, async (request, reply) => reply.code(201).send({ maintenance: Views.maintenance(s.createMaintenance(/** @type {any} */ (request.body), request.apiKey.id), s.now()) }));
     api.delete('/maintenance/:id', { config: { audit: AuditClient.route('atc-status.maintenance.delete', (r) => ({ type: 'maintenance', id: mid(r) })) }, ...admin, schema: { params: Schemas.maintenanceParams } }, async (request, reply) => { s.deleteMaintenance(mid(request)); return reply.code(204).send(); });
 
     // ---- status page subscribers (addresses: admin keys only)
@@ -241,7 +242,7 @@ export class StatusApi {
       return { items: page.map(Views.alert), nextCursor: rows.length > limit && last ? `${last.last_at}~${last.id}` : null };
     });
 
-    api.post('/alerts/:id/ack', { config: { idempotent: true, audit: AuditClient.route('atc-status.alert.ack', (r) => ({ type: 'alert', id: mid(r) })) }, ...admin, schema: { params: Schemas.alertParams } }, async (request) => ({ alert: Views.alert(this.alerts.ack(mid(request), request.apiKey.id)) }));
+    api.post('/alerts/:id/ack', { config: { idempotent: true, audit: AuditClient.route('atc-status.alert.ack', (r) => ({ type: 'alert', id: mid(r) })) }, ...write, schema: { params: Schemas.alertParams } }, async (request) => ({ alert: Views.alert(this.alerts.ack(mid(request), request.apiKey.id)) }));
 
     api.get('/stats', read, async () => s.stats());
   }
@@ -249,7 +250,7 @@ export class StatusApi {
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
-    ops.get('/metrics', { logLevel: 'warn', preHandler: ApiKeyAuth.require('read') }, async (_request, reply) => {
+    ops.get('/metrics', { logLevel: 'warn', preValidation: ApiKeyAuth.require('read') }, async (_request, reply) => {
       const s = this.service;
       const ms = s.list();
       const label = (/** @type {string} */ v) => v.replace(/[\\"\n]/g, '\\$&');
