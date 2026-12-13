@@ -18,10 +18,10 @@ Only monitors with `public: true` appear, by name. URLs, ids and error texts are
 Through the gateway (`routes.json`):
 
 ```json
-{ "id": "status-page", "pathPrefix": "/status", "upstreams": ["http://127.0.0.1:3018"], "methods": ["GET", "HEAD"], "rateLimit": 600 }
+{ "id": "status-page", "pathPrefix": "/status", "upstreams": ["http://127.0.0.1:3018"], "methods": ["GET", "HEAD", "POST", "OPTIONS"], "rateLimit": 600, "bodyLimit": 4096 }
 ```
 
-`/status` and `/status/summary.json` are the only paths under that prefix, so nothing else of the service is reachable through it.
+Under that prefix the service serves the page, `/status/summary.json`, the subscription form (`POST /status/subscribe`) and the confirm and unsubscribe links (`GET`/`POST /status/(un)subscribe/:token`); nothing else of the service is reachable through it. `POST` is needed for the subscription flow (see [subscriptions.md](subscriptions.md)); the small `bodyLimit` fits the form. `STATUS_PUBLIC_URL` is the gateway's public origin, because the links in the mails are built as `STATUS_PUBLIC_URL` + `/status/...`. The stack's `setup` writes this route.
 
 Pitfalls:
 - The page title comes from `STATUS_PAGE_TITLE`; monitor names are what the public sees, so name them for customers.
