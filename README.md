@@ -50,8 +50,7 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | DELETE | `/v1/subscribers/:id` | admin | Remove a subscriber |
 | POST | `/status/subscribe` | none | Subscription form of the public page (double opt-in) |
 | GET / POST | `/status/subscribe/:token`, `/status/unsubscribe/:token` | link | Confirm; leave the list (GET shows a button, POST acts) |
-| GET / POST | `/status/preferences/:token` | link | Subscriber preferences form: services to follow, a mail per incident or a daily/weekly digest |
-| PATCH | `/v1/subscribers/:token/preferences` | link | The same as JSON (`monitors`, `digest`) |
+| GET / POST | `/status/preferences/:token` | link | Subscriber preferences: services to follow, a mail per incident or a daily/weekly digest. `POST` takes the page's form (answers HTML) or JSON `{ monitors?, digest? }` (answers `{ id, monitors, digest }`) |
 | GET | `/feed.xml`, `/status/feed.xml` | none | RSS 2.0 of incidents and maintenance on public monitors (cached 60 s); the second path is under the gateway's `/status` route |
 | GET | `/v1/stats` | read | Monitors by state, open and recent incidents |
 
@@ -59,7 +58,7 @@ Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_A
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor` (a cursor that is not one is `400 INVALID_CURSOR` on maintenance). Monitors are a complete list (`nextCursor: null`); maintenance pages by state; incidents, alerts and subscribers page newest first. Incidents, alerts, maintenance windows and subscribers have `<prefix>_<time><random>` ids (the platform's one id format); monitor ids are natural keys.
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Cursors are opaque; one that was not issued by that list is `400 INVALID_CURSOR` on every list. Monitors are a complete list (`nextCursor: null`); maintenance pages by state; incidents, alerts and subscribers page newest first. Incidents, alerts, maintenance windows and subscribers have `<prefix>_<time><random>` ids (the platform's one id format); monitor ids are natural keys.
 - Incident updates, maintenance creation and alert acks honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`. Monitor PUT is never cached because it can return a ping token.
 
 ## Maintenance, uptime and post-mortems
@@ -116,6 +115,10 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted). The force-exit budget is 60 000 (longest monitor timeout) + max(`NOTIFY_TIMEOUT_MS`, `ALERT_WEBHOOK_TIMEOUT_MS`) + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (85 000 ms by default); PM2 `kill_timeout` (90 000) must exceed it, see [docs/READINESS.md](docs/READINESS.md) |
 
 ## Breaking changes
+
+- 1.42: every paged list (`/v1/monitors/:id/checks`, `/v1/incidents`, `/v1/alerts`, `/v1/maintenance`, `/v1/subscribers`) takes an opaque `cursor` (the `nextCursor` it issued); the readable forms (`<seq>`, `<ms>~<id>`, `<subscriber id>`) are refused with `400 INVALID_CURSOR`.
+- 1.42: `PATCH /v1/subscribers/:token/preferences` is removed; the JSON form is `POST /status/preferences/:token` with `Content-Type: application/json` (same body and answer), reachable through the gateway's public `/status` route.
+- 1.42: subscriber links mailed before 1.41 (random tokens) no longer work; schema v4 removes the stored unsubscribe hashes. Only `<subscriber id>.<HMAC>` links open.
 
 - 1.41: `GET /v1/maintenance` answers `{ items, nextCursor }` with `?state=current|upcoming|past` (default: every window, newest start first); the `{ current, past }` shape is removed. A client that read `current`/`past` must ask for `state=current` and `state=upcoming` (the old `current` held both) and `state=past`.
 - 1.41: a `tls` monitor whose certificate expires within `warnDays` no longer fails its check or opens an incident: it is `degraded` and raises one `tls_expiring` alert per certificate. Expired and invalid certificates still fail. A new tls monitor without `warnDays` stores none and follows `TLS_WARN_DAYS`.

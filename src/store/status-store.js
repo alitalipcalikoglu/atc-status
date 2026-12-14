@@ -60,9 +60,8 @@ export class StatusStore {
       updOf: raw.prepare('SELECT * FROM incident_updates WHERE incident = ? ORDER BY seq'),
       subByEmail: raw.prepare('SELECT * FROM subscribers WHERE email = ?'),
       subByToken: raw.prepare('SELECT * FROM subscribers WHERE token_hash = ?'),
-      subInsert: raw.prepare('INSERT INTO subscribers (id, email, token_hash, unsub_hash, confirmed_at, created_at, token_at) VALUES (?, ?, ?, ?, NULL, ?, ?)'),
+      subInsert: raw.prepare('INSERT INTO subscribers (id, email, token_hash, confirmed_at, created_at, token_at) VALUES (?, ?, ?, NULL, ?, ?)'),
       subById: raw.prepare('SELECT * FROM subscribers WHERE id = ?'),
-      subByUnsub: raw.prepare('SELECT * FROM subscribers WHERE unsub_hash = ?'),
       subPrefs: raw.prepare('UPDATE subscribers SET monitors = ?, digest = ? WHERE id = ?'),
       subDigestDue: raw.prepare('SELECT * FROM subscribers WHERE digest = ? AND confirmed_at IS NOT NULL AND COALESCE(digest_at, confirmed_at) < ? ORDER BY id LIMIT ?'),
       subDigestAt: raw.prepare('UPDATE subscribers SET digest_at = ? WHERE id = ?'),
@@ -278,12 +277,10 @@ export class StatusStore {
   subscriberByEmail(email) { return /** @type {any} */ (this.stmt.subByEmail.get(email)); }
   /** @param {string} hash @returns {import('../types.js').SubscriberRow|undefined} */
   subscriberByToken(hash) { return /** @type {any} */ (this.stmt.subByToken.get(hash)); }
-  /** @param {string} id @param {string} email @param {string} hash @param {string} unsubHash @param {number} at */
-  subscriberInsert(id, email, hash, unsubHash, at) { this.stmt.subInsert.run(id, email, hash, unsubHash, at, at); }
+  /** @param {string} id @param {string} email @param {string} hash @param {number} at */
+  subscriberInsert(id, email, hash, at) { this.stmt.subInsert.run(id, email, hash, at, at); }
   /** @param {string} id @returns {import('../types.js').SubscriberRow|undefined} */
   subscriber(id) { return /** @type {any} */ (this.stmt.subById.get(id)); }
-  /** A pre-v3 unsubscribe link, by the SHA-256 of its token. @param {string} hash @returns {import('../types.js').SubscriberRow|undefined} */
-  subscriberByUnsub(hash) { return /** @type {any} */ (this.stmt.subByUnsub.get(hash)); }
   /** @param {string} id @param {string[]|null} monitors @param {'none'|'daily'|'weekly'} digest */
   subscriberPrefs(id, monitors, digest) { this.stmt.subPrefs.run(monitors ? JSON.stringify(monitors) : null, digest, id); }
   /** Confirmed subscribers of a digest kind whose last period ended before `before`. @param {'daily'|'weekly'} digest @param {number} before @param {number} limit @returns {import('../types.js').SubscriberRow[]} */

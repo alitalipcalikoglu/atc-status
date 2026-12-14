@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Ids } from '@atc-web/atc-service-core/ids';
+import { Cursor } from '@atc-web/atc-service-core/pagination';
+import { PageCursor } from './page-cursor.js';
 import { StatusError } from './errors.js';
 import { MaintenanceCalendar } from './maintenance-calendar.js';
 import { SubscriberLinks } from './subscriber-links.js';
@@ -335,21 +337,16 @@ export class StatusService {
   }
 
   /**
-   * One page of windows. The cursor is `<time>~<id>` from the previous page.
+   * One page of windows. The cursor is the opaque `nextCursor` of the previous page (`400 INVALID_CURSOR` otherwise).
    * @param {{ state?: 'current'|'upcoming'|'past', limit?: number, cursor?: string }} q
    */
   listMaintenance(q = {}) {
     const limit = q.limit ?? 50;
-    let after;
-    if (q.cursor !== undefined) {
-      const m = /^([0-9]{1,15})~(mnt_[0-9a-z]{6,12}[0-9a-f]{16})$/.exec(q.cursor);
-      if (!m) throw new StatusError('INVALID_CURSOR', 'cursor is not a nextCursor of this list');
-      after = { at: Number(m[1]), id: m[2] };
-    }
+    const after = q.cursor !== undefined ? PageCursor.atId(q.cursor, 'mnt') : undefined;
     const rows = this.store.maintPage({ state: q.state, now: this.now(), after, limit: limit + 1 });
     const page = rows.slice(0, limit);
     const last = page.at(-1);
-    return { items: page, nextCursor: rows.length > limit && last ? `${q.state === 'past' ? last.ends_at : last.starts_at}~${last.id}` : null };
+    return { items: page, nextCursor: rows.length > limit && last ? Cursor.encode({ at: q.state === 'past' ? last.ends_at : last.starts_at, id: last.id }) : null };
   }
 
   /** The active window covering a monitor, if any. @param {string} monitor @param {number} at */
@@ -417,8 +414,8 @@ export class StatusService {
     if (existing) this.store.subscriberToken(existing.id, StatusService.hashToken(token), now);
     else {
       const id = Ids.create('sub', now);
-      // Nothing usable is stored for the unsubscribe link: only the hash of its HMAC-derived token (the column is NOT NULL UNIQUE).
-      this.store.subscriberInsert(id, address, StatusService.hashToken(token), SubscriberLinks.hash(this.links.token(id)), now);
+      // Nothing is stored for the unsubscribe and preferences links: their token is an HMAC of the id.
+      this.store.subscriberInsert(id, address, StatusService.hashToken(token), now);
     }
     try {
       await this.notifier.subscriberConfirm(address, `${this.config.page.publicUrl}/status/subscribe/${token}`, this.config.page.title);
@@ -437,12 +434,12 @@ export class StatusService {
   }
 
   /**
-   * The confirmed subscriber a mail link names: an HMAC token, or a pre-v3 token by its hash.
+   * The confirmed subscriber a mail link (HMAC token) names.
    * @param {string} token @returns {import('../types.js').SubscriberRow}
    */
   subscriberOf(token) {
-    const ref = this.links.parse(token);
-    const s = ref === null ? undefined : 'id' in ref ? this.store.subscriber(ref.id) : this.store.subscriberByUnsub(ref.hash);
+    const id = this.links.parse(token);
+    const s = id === null ? undefined : this.store.subscriber(id);
     if (!s?.confirmed_at) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'this link is not valid');
     return s;
   }

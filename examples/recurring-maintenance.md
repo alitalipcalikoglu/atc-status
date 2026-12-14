@@ -38,10 +38,10 @@ st -X PATCH $STATUS/v1/maintenance/mnt_… -d '{ "endsAt": "2027-01-03T04:00:00Z
 st "$STATUS/v1/maintenance?state=current"            # active now
 st "$STATUS/v1/maintenance?state=upcoming&limit=20"  # soonest first
 st "$STATUS/v1/maintenance?state=past"               # newest end first
-st "$STATUS/v1/maintenance?state=past&cursor=1798771200000~mnt_…"
+st "$STATUS/v1/maintenance?state=past&cursor=<nextCursor>"
 ```
 
-Every answer is `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Without `state` every window comes back, newest start first. A cursor that is not a `nextCursor` is `400 INVALID_CURSOR`.
+Every answer is `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Without `state` every window comes back, newest start first. The cursor is opaque: pass it back unchanged. A cursor that is not a `nextCursor` of this list is `400 INVALID_CURSOR`.
 
 **Breaking (1.41):** the old `{ current, past }` answer is gone. `current` used to hold active and planned windows: ask for `state=current` and `state=upcoming`.
 

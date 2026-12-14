@@ -287,7 +287,7 @@ paths:
       tags: [monitors]
       parameters:
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" }, description: "1-200, default 50." }
-        - { name: cursor, in: query, schema: { type: string, pattern: "^[0-9]{1,15}$" } }
+        - { name: cursor, in: query, description: "Opaque `nextCursor` of the previous page; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
       responses:
         "200":
           description: One page.
@@ -308,7 +308,7 @@ paths:
         - { name: monitor, in: query, schema: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,63}$" } }
         - { name: state, in: query, schema: { type: string, enum: [open, closed] } }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
-        - { name: cursor, in: query, schema: { type: string } }
+        - { name: cursor, in: query, description: "Opaque `nextCursor` of the previous page; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
       responses:
         "200":
           description: One page.
@@ -369,7 +369,7 @@ paths:
       parameters:
         - { name: state, in: query, schema: { type: string, enum: [current, upcoming, past] } }
         - { name: limit, in: query, description: "1-100, default 50.", schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
-        - { name: cursor, in: query, description: "`nextCursor` of the previous page (`<ms>~<id>`); anything else is `400 INVALID_CURSOR`.", schema: { type: string, maxLength: 100 } }
+        - { name: cursor, in: query, description: "Opaque `nextCursor` of the previous page; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
       responses:
         "200": { description: One page., content: { application/json: { schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Maintenance" } }, nextCursor: { type: [string, "null"] } } } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -451,7 +451,7 @@ paths:
       tags: [subscribers]
       parameters:
         - { name: limit, in: query, required: false, description: "1-500, default 100.", schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$" } }
-        - { name: cursor, in: query, required: false, description: Opaque `nextCursor` from the previous page., schema: { type: string, pattern: "^sub_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
+        - { name: cursor, in: query, required: false, description: "Opaque `nextCursor` of the previous page; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
       responses:
         "200":
           description: A page of subscribers, newest first, and the totals.
@@ -480,24 +480,8 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
-  /v1/subscribers/{token}/preferences:
-    parameters: [{ name: token, in: path, required: true, description: The link token from a subscriber mail (the credential; no API key)., schema: { type: string, minLength: 20, maxLength: 80 } }]
-    patch:
-      operationId: atc-status.subscribers.setPreferences
-      summary: A subscriber chooses services and a digest (link token)
-      description: "`monitors`: public monitor ids to hear about (null or empty = all). `digest`: `none` = a mail per incident; `daily` / `weekly` = one summary per period at `DIGEST_HOUR_UTC` (weekly on Mondays) instead. Omitted fields keep their value. Rate limited per address (10 per minute)."
-      tags: [subscribers]
-      security: []
-      x-stack-visibility: public
-      requestBody: { required: true, content: { application/json: { schema: { type: object, additionalProperties: false, minProperties: 1, properties: { monitors: { type: [array, "null"], maxItems: 100, items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } } } }
-      responses:
-        "200": { description: The saved preferences., content: { application/json: { schema: { type: object, required: [id, monitors, digest], properties: { id: { type: string }, monitors: { type: [array, "null"], items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } } } }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "429": { description: Rate limited. }
-
   /status/preferences/{token}:
-    parameters: [{ name: token, in: path, required: true, schema: { type: string } }]
+    parameters: [{ name: token, in: path, required: true, description: "The link token from a subscriber mail (`<subscriber id>.<HMAC>`; the credential, no API key).", schema: { type: string, minLength: 1, maxLength: 128 } }]
     get:
       operationId: atc-status.page.preferencesPage
       summary: The preferences link in every subscriber mail (a form; changes nothing)
@@ -509,15 +493,26 @@ paths:
         "404": { description: HTML page; not a valid link., content: { text/html: { schema: { type: string } } } }
     post:
       operationId: atc-status.page.preferences
-      summary: Save the preferences form
+      summary: Save a subscriber's preferences (the page's form, or the same choices as JSON)
+      description: "`monitors`: public monitor ids to hear about (null or empty = all). `digest`: `none` = a mail per incident; `daily` / `weekly` = one summary per period at `DIGEST_HOUR_UTC` (weekly on Mondays) instead. A JSON body keeps omitted fields; the form sends both. A form post answers HTML, a JSON body answers JSON. Any other content type is 415. Rate limited per address (10 per minute)."
       tags: [public]
       security: []
       x-stack-visibility: public
-      requestBody: { required: true, content: { application/x-www-form-urlencoded: { schema: { type: object, properties: { monitor: { type: array, items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } } } }
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded: { schema: { type: object, properties: { monitor: { type: array, items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } }
+          application/json: { schema: { type: object, additionalProperties: false, minProperties: 1, properties: { monitors: { type: [array, "null"], maxItems: 100, items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } }
       responses:
-        "200": { description: HTML page., content: { text/html: { schema: { type: string } } } }
-        "400": { description: HTML page; not a monitor of this page., content: { text/html: { schema: { type: string } } } }
-        "404": { description: HTML page; not a valid link., content: { text/html: { schema: { type: string } } } }
+        "200":
+          description: HTML page (form post) or the saved preferences (JSON).
+          content:
+            text/html: { schema: { type: string } }
+            application/json: { schema: { type: object, required: [id, monitors, digest], properties: { id: { type: string }, monitors: { type: [array, "null"], items: { type: string } }, digest: { type: string, enum: [none, daily, weekly] } } } }
+        "400": { description: "HTML page (form post), or `VALIDATION_FAILED` / `INVALID_ARGUMENT` (JSON).", content: { text/html: { schema: { type: string } }, application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "404": { description: "HTML page (form post), or `SUBSCRIBER_NOT_FOUND` (JSON): not a valid link.", content: { text/html: { schema: { type: string } }, application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "415": { description: Neither a form post nor JSON. }
+        "429": { description: Rate limited. }
 
   /status/subscribe:
     post:
@@ -605,7 +600,7 @@ paths:
       parameters:
         - { name: state, in: query, schema: { type: string, enum: [open, acked] } }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
-        - { name: cursor, in: query, schema: { type: string } }
+        - { name: cursor, in: query, description: "Opaque `nextCursor` of the previous page; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
       responses:
         "200":
           description: One page.

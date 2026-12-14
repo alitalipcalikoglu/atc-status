@@ -48,8 +48,8 @@ test('links: HMAC tokens are verified, never stored; a forged or foreign-key tok
   const token = s.links.token(sub.id);
   assert.match(token, SubscriberLinks.TOKEN);
   assert.equal(JSON.stringify(s.store.raw.prepare('SELECT * FROM subscribers').all()).includes(token.split('.')[1]), false, 'the token is nowhere in the table');
-  assert.equal(s.store.subscriber(sub.id)?.unsub_hash, SubscriberLinks.hash(token));
-  assert.deepEqual(s.links.parse(token), { id: sub.id });
+  assert.equal(Object.keys(/** @type {object} */ (s.store.subscriber(sub.id))).some((k) => k.startsWith('unsub')), false, 'nothing about the link is stored');
+  assert.equal(s.links.parse(token), sub.id);
   assert.equal(s.links.parse(`${sub.id}.${'A'.repeat(32)}`), null);
   assert.equal(new SubscriberLinks('k'.repeat(40)).parse(token), null, 'another key does not accept it');
   assert.throws(() => s.service.subscriberOf(`${sub.id}.${'A'.repeat(32)}`), code('SUBSCRIBER_NOT_FOUND'));
@@ -64,26 +64,33 @@ test('links: HMAC tokens are verified, never stored; a forged or foreign-key tok
   assert.equal(s.store.subscriber(sub.id), undefined);
 });
 
-test('migration v3: plaintext unsubscribe tokens are hashed in place and links mailed before keep working', () => {
+test('migration v4: stored unsubscribe tokens are removed, queued mails survive, only HMAC links open', () => {
   const path = join(dir, 'v2.db');
   class V2 extends CoreDatabase { static MIGRATIONS = Database.MIGRATIONS.slice(0, 2); }
+  class V3 extends CoreDatabase { static MIGRATIONS = Database.MIGRATIONS.slice(0, 3); }
   const old = new V2(path);
-  const legacy = 'L'.repeat(16) + 'egacyToken_-0123';
-  old.raw.prepare('INSERT INTO subscribers (id, email, token_hash, unsub_token, confirmed_at, created_at, token_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run('sub_000000aaaaaaaaaaaaaaaa', 'old@example.com', 'f'.repeat(64), legacy, 1, 1, 1);
+  const plaintext = 'L'.repeat(16) + 'egacyToken_-0123';
+  old.raw.prepare('INSERT INTO subscribers (id, email, token_hash, unsub_token, confirmed_at, created_at, token_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run('sub_000000aaaaaaaaaaaaaaaa', 'old@example.com', 'f'.repeat(64), plaintext, 1, 1, 1);
   old.raw.prepare('INSERT INTO maintenance (id, title, message, monitors, starts_at, ends_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('mnt_000000aaaaaaaaaaaaaaaa', 'w', '', null, 1, 2, 'x', 1);
   old.close();
+  const v3 = new V3(path, { backupDir: dir });
+  v3.raw.prepare("UPDATE subscribers SET monitors = '[\"api\"]', digest = 'daily' WHERE id = ?").run('sub_000000aaaaaaaaaaaaaaaa');
+  v3.raw.prepare("INSERT INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at) VALUES (?, 'incident', '{}', 'k1', 5, 5)").run('sub_000000aaaaaaaaaaaaaaaa');
+  v3.close();
   const db = new Database(path, { backupDir: dir });
-  assert.equal(db.schemaVersion, 3);
+  assert.equal(db.schemaVersion, 4);
   const row = /** @type {any} */ (db.raw.prepare('SELECT * FROM subscribers').get());
-  assert.deepEqual([row.unsub_hash, row.digest, row.monitors], [SubscriberLinks.hash(legacy), 'none', null]);
-  assert.equal(db.hashLegacyTokens(), 0, 'idempotent');
+  assert.deepEqual([row.id, row.email, row.confirmed_at, row.monitors, row.digest, 'unsub_hash' in row], ['sub_000000aaaaaaaaaaaaaaaa', 'old@example.com', 1, '["api"]', 'daily', false]);
+  assert.deepEqual(/** @type {any} */ ({ ...db.raw.prepare('SELECT subscriber, idem_key FROM subscriber_mails').get() }), { subscriber: 'sub_000000aaaaaaaaaaaaaaaa', idem_key: 'k1' }, 'the queued mail is not cascaded away');
   assert.deepEqual(/** @type {any} */ ({ ...db.raw.prepare('SELECT series, occurrence, updated_at FROM maintenance').get() }), { series: 'mnt_000000aaaaaaaaaaaaaaaa', occurrence: 1, updated_at: 1 });
+  assert.equal(db.raw.prepare('PRAGMA foreign_key_check').all().length, 0);
   db.close();
-  assert.equal(readFileSync(path).includes(legacy), false, 'the plaintext token is not left in the database file');
+  assert.equal(readFileSync(path).includes(plaintext), false, 'no old token is left in the database file');
   const s = testService(PUBLIC, { db: new Database(path) });
-  assert.equal(s.service.subscriberOf(legacy).email, 'old@example.com', 'a link from a mail sent before the upgrade still works');
-  assert.throws(() => s.service.subscriberOf('M'.repeat(32)), code('SUBSCRIBER_NOT_FOUND'));
-  s.service.unsubscribe(legacy);
+  assert.throws(() => s.service.subscriberOf(plaintext), code('SUBSCRIBER_NOT_FOUND'), 'regression: a pre-v3 random token no longer opens anything');
+  assert.equal(SubscriberLinks.wellFormed(plaintext), false);
+  assert.equal(s.service.subscriberOf(s.links.token('sub_000000aaaaaaaaaaaaaaaa')).email, 'old@example.com');
+  s.service.unsubscribe(s.links.token('sub_000000aaaaaaaaaaaaaaaa'));
   assert.equal(s.store.subscriberCounts().total, 0);
   s.db.close();
 });
@@ -186,7 +193,7 @@ test('digest: daily and weekly summaries at DIGEST_HOUR_UTC, only with something
   assert.equal(n.sent.at(-1)?.to, 'weekly@example.com');
 });
 
-test('HTTP: preferences page and form, PATCH /v1/subscribers/:token/preferences, unsubscribe with the new link', async (t) => {
+test('HTTP: preferences page, form and JSON under /status/preferences/:token, unsubscribe with the new link', async (t) => {
   const n = recorder();
   const { app, service, store, links } = await buildApp(PUBLIC, {}, { notifier: n });
   t.after(() => app.close());
@@ -208,13 +215,17 @@ test('HTTP: preferences page and form, PATCH /v1/subscribers/:token/preferences,
   assert.equal(res.statusCode, 400);
   assert.equal((await app.inject({ url: `/status/preferences/${sub.id}.${'x'.repeat(32)}` })).statusCode, 404);
 
-  const patch = (/** @type {string} */ tk, /** @type {unknown} */ body) => app.inject({ method: 'PATCH', url: `/v1/subscribers/${tk}/preferences`, headers: { 'content-type': 'application/json' }, payload: JSON.stringify(body) });
+  const patch = (/** @type {string} */ tk, /** @type {unknown} */ body) => app.inject({ method: 'POST', url: `/status/preferences/${tk}`, headers: { 'content-type': 'application/json' }, payload: JSON.stringify(body) });
+  // Regression: the JSON form lives under the public /status prefix only; the /v1 duplicate is gone.
+  assert.equal((await app.inject({ method: 'PATCH', url: `/v1/subscribers/${token}/preferences`, headers: { 'content-type': 'application/json' }, payload: '{"digest":"none"}' })).statusCode, 404);
   res = await patch(token, { monitors: null, digest: 'daily' });
   assert.deepEqual([res.statusCode, res.json()], [200, { id: sub.id, monitors: null, digest: 'daily' }]);
   assert.equal((await patch(token, { digest: 'hourly' })).statusCode, 400);
   assert.equal((await patch(token, { extra: 1 })).statusCode, 400);
   assert.equal((await patch(token, {})).statusCode, 400);
   assert.equal((await patch(`${sub.id}.${'y'.repeat(32)}`, { digest: 'none' })).json().error.code, 'SUBSCRIBER_NOT_FOUND');
+  assert.equal((await patch(token, { monitors: ['internal'] })).json().error.code, 'INVALID_ARGUMENT', 'JSON errors answer the JSON envelope');
+  assert.equal((await app.inject({ method: 'POST', url: `/status/preferences/${token}`, headers: { 'content-type': 'text/plain' }, payload: 'x' })).statusCode, 415);
   let last = 0;
   for (let i = 0; i < 10; i++) last = (await patch(token, { digest: 'none' })).statusCode;
   assert.equal(last, 429, 'the token route is rate limited');

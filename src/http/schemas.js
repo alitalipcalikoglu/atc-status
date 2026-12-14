@@ -1,5 +1,7 @@
 /** JSON Schemas for the HTTP surface. */
 export class Schemas {
+  /** Opaque `nextCursor` of the previous page; its content is checked by the list (`400 INVALID_CURSOR`). */
+  static cursor = { type: 'string', minLength: 1, maxLength: 512 };
   static monitorId = { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$' };
   static pingParams = { type: 'object', properties: { id: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$' }, token: { type: 'string', pattern: '^[0-9a-f]{40}$' } }, required: ['id', 'token'] };
   static incidentId = { type: 'string', pattern: '^inc_[0-9a-z]{6,12}[0-9a-f]{16}$' };
@@ -38,7 +40,7 @@ export class Schemas {
   static alertParams = { type: 'object', properties: { id: Schemas.alertId }, required: ['id'] };
   static alertsQuery = {
     type: 'object', additionalProperties: false,
-    properties: { state: { type: 'string', enum: ['open', 'acked'] }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}~alr_[0-9a-z]{6,12}[0-9a-f]{16}$' } },
+    properties: { state: { type: 'string', enum: ['open', 'acked'] }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: Schemas.cursor },
   };
 
   static maintenanceId = { type: 'string', pattern: '^mnt_[0-9a-z]{6,12}[0-9a-f]{16}$' };
@@ -57,14 +59,14 @@ export class Schemas {
   static patchMaintenance = { type: 'object', additionalProperties: false, minProperties: 1, properties: Schemas.maintenanceFields };
   static maintenanceQuery = {
     type: 'object', additionalProperties: false,
-    properties: { state: { type: 'string', enum: ['current', 'upcoming', 'past'] }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 100 } },
+    properties: { state: { type: 'string', enum: ['current', 'upcoming', 'past'] }, limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: Schemas.cursor },
   };
   static patchIncident = { type: 'object', additionalProperties: false, required: ['postmortem'], properties: { postmortem: { type: ['string', 'null'], maxLength: 20_000 } } };
   static incidentUpdate = { type: 'object', additionalProperties: false, required: ['status', 'message'], properties: { status: { type: 'string', enum: ['investigating', 'identified', 'monitoring', 'resolved'] }, message: { type: 'string', minLength: 1, maxLength: 2_000 } } };
   static subscriberParams = { type: 'object', properties: { id: { type: 'string', pattern: '^sub_[0-9a-z]{6,12}[0-9a-f]{16}$' } }, required: ['id'] };
-  static subscribersQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$' }, cursor: { type: 'string', pattern: '^sub_[0-9a-z]{6,12}[0-9a-f]{16}$' } } };
+  static subscribersQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|500)$' }, cursor: Schemas.cursor } };
   static tokenParams = { type: 'object', properties: { token: { type: 'string', pattern: '^[A-Za-z0-9_-]{20,64}$' } }, required: ['token'] };
-  /** Body of `PATCH /v1/subscribers/:token/preferences` (parsed by hand: that route takes the raw body). */
+  /** JSON body of `POST /status/preferences/:token`. */
   static preferences = {
     type: 'object', additionalProperties: false, minProperties: 1,
     properties: { monitors: { type: ['array', 'null'], maxItems: 100, items: Schemas.monitorId }, digest: { type: 'string', enum: ['none', 'daily', 'weekly'] } },
@@ -72,14 +74,14 @@ export class Schemas {
 
   static monitorParams = { type: 'object', properties: { id: Schemas.monitorId }, required: ['id'] };
   static incidentParams = { type: 'object', properties: { id: Schemas.incidentId }, required: ['id'] };
-  static checksQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}$' } } };
+  static checksQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.cursor } };
   static incidentsQuery = {
     type: 'object', additionalProperties: false,
     properties: {
       monitor: Schemas.monitorId,
       state: { type: 'string', enum: ['open', 'closed'] },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', pattern: '^[0-9]{1,15}~inc_[0-9a-z]{6,12}[0-9a-f]{16}$' },
+      cursor: Schemas.cursor,
     },
   };
 }

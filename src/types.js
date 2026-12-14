@@ -207,7 +207,6 @@ export {};
  * @property {string} id
  * @property {string} email
  * @property {string} token_hash
- * @property {string} unsub_hash    SHA-256 of an unsubscribe token (pre-v3 links, or the HMAC-derived one).
  * @property {number|null} token_at  When the confirmation mail was last sent.
  * @property {number|null} confirmed_at
  * @property {number} created_at

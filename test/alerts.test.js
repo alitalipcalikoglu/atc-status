@@ -67,7 +67,8 @@ test('API: the hook takes the raw signed body without a key; alerts are listed a
   const hook = (/** @type {string} */ body, /** @type {string|undefined} */ sig) => app.inject({ method: 'POST', url: '/v1/hooks/webhook-out', payload: body, headers: { 'content-type': 'application/json', ...(sig ? { 'x-webhook-signature': sig } : {}) } });
   assert.equal((await hook(d.body, undefined)).statusCode, 401);
   assert.equal((await hook(d.body, Signer.sign(d.body, Math.floor(Date.now() / 1000), [SECRET], { method: 'POST', path: '/v1/other' }))).statusCode, 401, 'a signature captured for another path does not open this one');
-  assert.equal((await hook(d.body, Signer.sign(d.body, Math.floor(Date.now() / 1000), [SECRET]))).statusCode, 401, 'an unscoped v1 tag is refused');
+  const t0 = Math.floor(Date.now() / 1000);
+  assert.equal((await hook(d.body, `t=${t0},v1=${Signer.digest(SECRET, d.body, t0).toString('hex')}`)).statusCode, 401, 'an unscoped v1 tag is refused');
   const ok = await hook(d.body, d.signature);
   assert.deepEqual([ok.statusCode, JSON.parse(ok.body).outcome], [202, 'alerted']);
   const list = JSON.parse((await app.inject({ url: '/v1/alerts?state=open', headers: bearer(READ_KEY) })).body);

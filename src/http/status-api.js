@@ -4,6 +4,8 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { Cursor } from '@atc-web/atc-service-core/pagination';
+import { PageCursor } from '../domain/page-cursor.js';
 import { StatusError } from '../domain/errors.js';
 import { StatusService } from '../domain/status-service.js';
 import { SubscriberLinks } from '../domain/subscriber-links.js';
@@ -86,7 +88,7 @@ export class StatusApi {
     registerInfo(app, { service: 'atc-status', version: this.version, capabilities: ['http-checks', 'tcp-tls-heartbeat-checks', 'dns-checks', 'maintenance-windows', 'recurring-maintenance', 'incident-updates', 'postmortems', 'rss-feed', 'tls-expiry-warnings', 'per-monitor-alert-routing', ...(config.alertWebhook ? ['alert-webhooks'] : []), ...(this.service.subscriptionsEnabled ? ['status-subscriptions', 'subscriber-preferences', 'subscriber-digests'] : []), 'incidents', 'alert-hub', 'email-alerts', 'public-status-page', 'seeded-monitors', 'ssrf-guard'], schemaVersion: this.db.schemaVersion });
     this.#registerPublic(app);
     await app.register((hooks) => this.#registerHooks(hooks));
-    await app.register((subs) => this.#registerSubscriberApi(subs));
+    await app.register((prefs) => this.#registerPreferences(prefs));
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
@@ -97,7 +99,7 @@ export class StatusApi {
     hooks.removeAllContentTypeParsers();
     hooks.addContentTypeParser('*', { parseAs: 'string' }, (_request, body, done) => done(null, body));
     await hooks.register(rateLimit, { global: false, errorResponseBuilder: (_r, c) => Object.assign(new Error(`rate limit exceeded, retry in ${c.after}`), { statusCode: 429, code: 'RATE_LIMITED' }) });
-    const page = (/** @type {FastifyReply} */ reply, /** @type {number} */ code, /** @type {string} */ title, /** @type {string} */ text, /** @type {string} */ form = '') => reply.code(code).header('content-security-policy', StatusPage.CSP).header('cache-control', 'no-store').header('referrer-policy', 'no-referrer').type('text/html; charset=utf-8').send(StatusPage.message(this.config.page.title, title, text, form, `${this.config.page.publicUrl ?? ''}/status`));
+    const page = (/** @type {FastifyReply} */ reply, /** @type {number} */ code, /** @type {string} */ title, /** @type {string} */ text, /** @type {string} */ form = '') => this.#page(reply, code, title, text, form);
     const limited = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
     const token = (/** @type {FastifyRequest} */ r) => /** @type {{ token: string }} */ (r.params).token;
     const valid = (/** @type {string} */ t) => /^[A-Za-z0-9_-]{20,64}$/.test(t);
@@ -128,30 +130,6 @@ export class StatusApi {
       try { if (!link(token(request))) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'bad token'); /** @type {any} */ (request).auditSubscriber = this.service.unsubscribe(token(request)); } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.'); throw err; }
       return page(reply, 200, 'Unsubscribed', 'You will not get status e-mails any more.');
     });
-    // Preferences from the link in every subscriber mail: which services, and a mail per incident or a daily/weekly summary.
-    const notValid = (/** @type {FastifyReply} */ reply) => page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.');
-    hooks.get('/status/preferences/:token', limited, async (request, reply) => {
-      if (!link(token(request))) return notValid(reply);
-      try {
-        const s = this.service.subscriberOf(token(request));
-        return page(reply, 200, 'Your status e-mails', `Choose what ${s.email} hears about.`, StatusPage.preferencesForm(this.service.publicMonitors(), StatusService.preferencesOf(s)));
-      } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return notValid(reply); throw err; }
-    });
-    hooks.post('/status/preferences/:token', { config: { ...limited.config, audit: AuditClient.route('atc-status.subscriber.preferences', subscriberTarget) } }, async (request, reply) => {
-      if (!link(token(request))) return notValid(reply);
-      const form = new URLSearchParams(typeof request.body === 'string' ? request.body : '');
-      const digest = /** @type {'none'|'daily'|'weekly'} */ (form.get('digest') ?? 'none');
-      try {
-        const r = this.service.setPreferences(token(request), { monitors: form.getAll('monitor').slice(0, 100), digest });
-        /** @type {any} */ (request).auditSubscriber = r.id;
-      } catch (err) {
-        const code = /** @type {StatusError} */ (err).code;
-        if (code === 'SUBSCRIBER_NOT_FOUND') return notValid(reply);
-        if (code === 'INVALID_ARGUMENT') return page(reply, 400, 'Not saved', /** @type {Error} */ (err).message);
-        throw err;
-      }
-      return page(reply, 200, 'Saved', 'Your choices are saved. Every mail has a link back to this page.');
-    });
     // Signed, but every request costs an HMAC: a flood of bad signatures is cut off here.
     hooks.post('/v1/hooks/webhook-out', { config: { rateLimit: { max: 300, timeWindow: '1 minute' } } }, async (request, reply) => {
       const raw = typeof request.body === 'string' ? request.body : '';
@@ -161,20 +139,70 @@ export class StatusApi {
   }
 
   /**
-   * `PATCH /v1/subscribers/:token/preferences`: the JSON form of the preferences page. The link token is
-   * the credential (no API key), so it is rate limited per address like the other subscriber links.
-   * @param {FastifyInstance} subs
+   * Subscriber preferences under the public `/status` prefix (the gateway's `status-page` route), from
+   * the link in every subscriber mail; the link token (HMAC, `SubscriberLinks`) is the credential, no API
+   * key. `GET` is the page. `POST` takes the page's form (`application/x-www-form-urlencoded`, answers
+   * HTML) or the same choices as JSON (`application/json`, `{ monitors?, digest? }`, answers
+   * `{ id, monitors, digest }` and the JSON error envelope). Rate limited per address like the other links.
+   * @param {FastifyInstance} prefs
    */
-  async #registerSubscriberApi(subs) {
-    await subs.register(rateLimit, { global: false, errorResponseBuilder: (_r, c) => Object.assign(new Error(`rate limit exceeded, retry in ${c.after}`), { statusCode: 429, code: 'RATE_LIMITED' }) });
-    subs.patch('/v1/subscribers/:token/preferences', {
-      config: { rateLimit: { max: 10, timeWindow: '1 minute' }, audit: AuditClient.route('atc-status.subscriber.preferences', (_r, b) => ({ type: 'subscriber', id: b?.id ?? '' }), (_r, b) => ({ digest: b?.digest, monitors: b?.monitors?.length ?? 'all' })) },
-      schema: { params: { type: 'object', properties: { token: { type: 'string', minLength: 20, maxLength: 80 } }, required: ['token'] }, body: Schemas.preferences },
-    }, async (request) => {
-      const { token } = /** @type {{ token: string }} */ (request.params);
-      if (!SubscriberLinks.wellFormed(token)) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'this link is not valid');
-      return this.service.setPreferences(token, /** @type {any} */ (request.body));
+  async #registerPreferences(prefs) {
+    // Only the two body forms: anything else (text/plain included) is 415.
+    prefs.removeContentTypeParser('text/plain');
+    prefs.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_request, body, done) => done(null, body));
+    await prefs.register(rateLimit, { global: false, errorResponseBuilder: (_r, c) => Object.assign(new Error(`rate limit exceeded, retry in ${c.after}`), { statusCode: 429, code: 'RATE_LIMITED' }) });
+    const page = (/** @type {FastifyReply} */ reply, /** @type {number} */ code, /** @type {string} */ title, /** @type {string} */ text, /** @type {string} */ form = '') => this.#page(reply, code, title, text, form);
+    const notValid = (/** @type {FastifyReply} */ reply) => page(reply, 404, 'Link not valid', 'This link is not valid or the address is no longer subscribed.');
+    const params = { type: 'object', properties: { token: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['token'] };
+    const token = (/** @type {FastifyRequest} */ r) => /** @type {{ token: string }} */ (r.params).token;
+    prefs.get('/status/preferences/:token', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } }, schema: { params } }, async (request, reply) => {
+      if (!SubscriberLinks.wellFormed(token(request))) return notValid(reply);
+      try {
+        const s = this.service.subscriberOf(token(request));
+        return page(reply, 200, 'Your status e-mails', `Choose what ${s.email} hears about.`, StatusPage.preferencesForm(this.service.publicMonitors(), StatusService.preferencesOf(s)));
+      } catch (err) { if (/** @type {StatusError} */ (err).code === 'SUBSCRIBER_NOT_FOUND') return notValid(reply); throw err; }
     });
+    prefs.post('/status/preferences/:token', {
+      config: {
+        rateLimit: { max: 10, timeWindow: '1 minute' },
+        audit: AuditClient.route('atc-status.subscriber.preferences', (r) => ({ type: 'subscriber', id: String(/** @type {any} */ (r).auditSubscriber ?? '') }), (r) => /** @type {any} */ (r).auditPreferences),
+      },
+      schema: {
+        params,
+        body: { content: { 'application/json': { schema: Schemas.preferences }, 'application/x-www-form-urlencoded': { schema: { type: 'string', maxLength: 4_096 } } } },
+      },
+    }, async (request, reply) => {
+      const json = typeof request.body !== 'string';
+      if (!SubscriberLinks.wellFormed(token(request))) {
+        if (json) throw new StatusError('SUBSCRIBER_NOT_FOUND', 'this link is not valid');
+        return notValid(reply);
+      }
+      /** @type {{ monitors?: string[]|null, digest?: 'none'|'daily'|'weekly' }} */
+      let input;
+      if (json) input = /** @type {any} */ (request.body);
+      else {
+        const form = new URLSearchParams(/** @type {string} */ (request.body));
+        input = { monitors: form.getAll('monitor').slice(0, 100), digest: /** @type {'none'|'daily'|'weekly'} */ (form.get('digest') ?? 'none') };
+      }
+      try {
+        const r = this.service.setPreferences(token(request), input);
+        /** @type {any} */ (request).auditSubscriber = r.id;
+        /** @type {any} */ (request).auditPreferences = { digest: r.digest, monitors: r.monitors?.length ?? 'all' };
+        if (json) return r;
+      } catch (err) {
+        if (json) throw err;
+        const code = /** @type {StatusError} */ (err).code;
+        if (code === 'SUBSCRIBER_NOT_FOUND') return notValid(reply);
+        if (code === 'INVALID_ARGUMENT') return page(reply, 400, 'Not saved', /** @type {Error} */ (err).message);
+        throw err;
+      }
+      return page(reply, 200, 'Saved', 'Your choices are saved. Every mail has a link back to this page.');
+    });
+  }
+
+  /** A small HTML page of the subscriber links. @param {FastifyReply} reply @param {number} code @param {string} title @param {string} text @param {string} [form] */
+  #page(reply, code, title, text, form = '') {
+    return reply.code(code).header('content-security-policy', StatusPage.CSP).header('cache-control', 'no-store').header('referrer-policy', 'no-referrer').type('text/html; charset=utf-8').send(StatusPage.message(this.config.page.title, title, text, form, `${this.config.page.publicUrl ?? ''}/status`));
   }
 
   /** @param {FastifyInstance} app */
@@ -264,19 +292,21 @@ export class StatusApi {
       const m = s.get(mid(request));
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const rows = s.store.checks(m.id, q.cursor ? Number(q.cursor) : Number.MAX_SAFE_INTEGER, limit + 1);
+      const before = q.cursor ? Cursor.decode(q.cursor, PageCursor.isSeq).seq : Number.MAX_SAFE_INTEGER;
+      const rows = s.store.checks(m.id, before, limit + 1);
       const page = rows.slice(0, limit);
-      return { items: page.map(Views.check), nextCursor: rows.length > limit ? String(page.at(-1)?.seq) : null };
+      const last = page.at(-1);
+      return { items: page.map(Views.check), nextCursor: rows.length > limit && last ? Cursor.encode({ seq: last.seq }) : null };
     });
 
     api.get('/incidents', { ...read, schema: { querystring: Schemas.incidentsQuery } }, async (request) => {
       const q = /** @type {{ monitor?: string, state?: 'open'|'closed', limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
-      const rows = s.store.incidents({ monitor: q.monitor, state: q.state, before: q.cursor ? { at: Number(at), id } : undefined, limit: limit + 1 });
+      const before = q.cursor ? PageCursor.atId(q.cursor, 'inc') : undefined;
+      const rows = s.store.incidents({ monitor: q.monitor, state: q.state, before, limit: limit + 1 });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
-      return { items: page.map((i) => Views.incident(i, s.now())), nextCursor: rows.length > limit && last ? `${last.opened_at}~${last.id}` : null };
+      return { items: page.map((i) => Views.incident(i, s.now())), nextCursor: rows.length > limit && last ? Cursor.encode({ at: last.opened_at, id: last.id }) : null };
     });
 
     api.get('/incidents/:id', { ...read, schema: { params: Schemas.incidentParams } }, async (request) => {
@@ -305,20 +335,21 @@ export class StatusApi {
     api.get('/subscribers', { ...admin, schema: { querystring: Schemas.subscribersQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 100;
-      const rows = s.store.subscribers(limit + 1, q.cursor);
+      const rows = s.store.subscribers(limit + 1, q.cursor ? PageCursor.id(q.cursor, 'sub') : undefined);
       const page = rows.slice(0, limit);
-      return { items: page.map(Views.subscriber), nextCursor: rows.length > limit ? page[page.length - 1].id : null, counts: s.store.subscriberCounts(), enabled: s.subscriptionsEnabled };
+      const last = page.at(-1);
+      return { items: page.map(Views.subscriber), nextCursor: rows.length > limit && last ? Cursor.encode({ id: last.id }) : null, counts: s.store.subscriberCounts(), enabled: s.subscriptionsEnabled };
     });
     api.delete('/subscribers/:id', { config: { audit: AuditClient.route('atc-status.subscriber.delete', (r) => ({ type: 'subscriber', id: mid(r) })) }, ...admin, schema: { params: Schemas.subscriberParams } }, async (request, reply) => { s.deleteSubscriber(mid(request)); return reply.code(204).send(); });
 
     api.get('/alerts', { ...read, schema: { querystring: Schemas.alertsQuery } }, async (request) => {
       const q = /** @type {{ state?: 'open'|'acked', limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
-      const rows = s.store.alerts({ state: q.state, before: q.cursor ? { at: Number(at), id } : undefined, limit: limit + 1 });
+      const before = q.cursor ? PageCursor.atId(q.cursor, 'alr') : undefined;
+      const rows = s.store.alerts({ state: q.state, before, limit: limit + 1 });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
-      return { items: page.map(Views.alert), nextCursor: rows.length > limit && last ? `${last.last_at}~${last.id}` : null };
+      return { items: page.map(Views.alert), nextCursor: rows.length > limit && last ? Cursor.encode({ at: last.last_at, id: last.id }) : null };
     });
 
     api.post('/alerts/:id/ack', { config: { idempotent: true, audit: AuditClient.route('atc-status.alert.ack', (r) => ({ type: 'alert', id: mid(r) })) }, ...write, schema: { params: Schemas.alertParams } }, async (request) => ({ alert: Views.alert(this.alerts.ack(mid(request), request.apiKey.id)) }));

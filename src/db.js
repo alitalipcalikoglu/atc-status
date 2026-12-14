@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { Database as CoreDatabase } from '@atc-web/atc-service-core/db';
 
 /** SQLite connection with schema migrations applied on open. */
@@ -152,8 +151,7 @@ export class Database extends CoreDatabase {
     CREATE INDEX incidents_closed ON incidents (closed_at);
 
     -- Subscribers: the unsubscribe token is no longer stored. New links carry an HMAC of the
-    -- subscriber id; links mailed before this version keep working through the SHA-256 of their
-    -- token, which Database#hashLegacyTokens writes over the plaintext right after this migration.
+    -- subscriber id (v4 removes the old column).
     ALTER TABLE subscribers RENAME COLUMN unsub_token TO unsub_hash;
     ALTER TABLE subscribers ADD COLUMN monitors TEXT;
     ALTER TABLE subscribers ADD COLUMN digest TEXT NOT NULL DEFAULT 'none' CHECK (digest IN ('none', 'daily', 'weekly'));
@@ -180,34 +178,44 @@ export class Database extends CoreDatabase {
       value  TEXT NOT NULL
     );
     `,
+    `
+    -- Subscriber links are HMAC tokens only: the stored unsubscribe hashes (and any token still in
+    -- plaintext from before v3) go. SQLite cannot drop a UNIQUE column, so the table is rebuilt; the
+    -- mail queue references it and is rebuilt around it so no queued mail is cascaded away. Freed
+    -- pages are zeroed so no old token lingers in the file.
+    PRAGMA secure_delete = ON;
+    CREATE TABLE subscriber_mails_keep AS SELECT * FROM subscriber_mails;
+    DROP TABLE subscriber_mails;
+    CREATE TABLE subscribers_next (
+      id            TEXT PRIMARY KEY,
+      email         TEXT NOT NULL UNIQUE,
+      token_hash    TEXT NOT NULL UNIQUE,
+      confirmed_at  INTEGER,
+      created_at    INTEGER NOT NULL,
+      token_at      INTEGER,
+      monitors      TEXT,
+      digest        TEXT NOT NULL DEFAULT 'none' CHECK (digest IN ('none', 'daily', 'weekly')),
+      digest_at     INTEGER
+    );
+    INSERT INTO subscribers_next (id, email, token_hash, confirmed_at, created_at, token_at, monitors, digest, digest_at)
+      SELECT id, email, token_hash, confirmed_at, created_at, token_at, monitors, digest, digest_at FROM subscribers;
+    DROP TABLE subscribers;
+    ALTER TABLE subscribers_next RENAME TO subscribers;
+    CREATE INDEX subscribers_digest ON subscribers (digest, confirmed_at);
+    CREATE TABLE subscriber_mails (
+      seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+      subscriber  TEXT NOT NULL REFERENCES subscribers(id) ON DELETE CASCADE,
+      kind        TEXT NOT NULL CHECK (kind IN ('incident', 'digest')),
+      payload     TEXT NOT NULL,
+      idem_key    TEXT NOT NULL UNIQUE,
+      attempts    INTEGER NOT NULL DEFAULT 0,
+      next_at     INTEGER NOT NULL,
+      created_at  INTEGER NOT NULL
+    );
+    INSERT INTO subscriber_mails (seq, subscriber, kind, payload, idem_key, attempts, next_at, created_at)
+      SELECT seq, subscriber, kind, payload, idem_key, attempts, next_at, created_at FROM subscriber_mails_keep;
+    DROP TABLE subscriber_mails_keep;
+    CREATE INDEX subscriber_mails_due ON subscriber_mails (next_at);
+    `,
   ];
-
-  /** @param {string} path @param {{ backupDir?: string, keepBackups?: number }} [opts] */
-  constructor(path, opts) {
-    super(path, opts);
-    this.hashLegacyTokens();
-  }
-
-  /**
-   * Replace unsubscribe tokens stored in plaintext (before schema v3) with their SHA-256, in place,
-   * so links already mailed keep working while the database no longer holds a usable token.
-   * Idempotent: a hash is 64 hex characters, a plaintext token 32 base64url ones.
-   * @returns {number} rows converted
-   */
-  hashLegacyTokens() {
-    const rows = /** @type {{ id: string, unsub_hash: string }[]} */ (/** @type {unknown} */ (this.raw.prepare('SELECT id, unsub_hash FROM subscribers WHERE length(unsub_hash) <> 64').all()));
-    if (!rows.length) return 0;
-    // Overwrite the freed cell contents too, so the plaintext does not linger in the file's free space.
-    this.raw.exec('PRAGMA secure_delete = ON');
-    const update = this.raw.prepare('UPDATE subscribers SET unsub_hash = ? WHERE id = ?');
-    this.raw.exec('BEGIN IMMEDIATE');
-    try {
-      for (const r of rows) update.run(createHash('sha256').update(r.unsub_hash).digest('hex'), r.id);
-      this.raw.exec('COMMIT');
-    } catch (err) {
-      this.raw.exec('ROLLBACK');
-      throw err;
-    }
-    return rows.length;
-  }
 }
