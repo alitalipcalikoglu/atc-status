@@ -52,8 +52,12 @@ export class Checker {
     else {
       /** @type {NodeJS.Timeout|undefined} */ let timer;
       try {
-        const vetted = await (m.origin === 'env' ? this.trusted : this.guard).resolve(m.url);
-        const hard = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new CallError(`timed out after ${m.timeout_ms}ms`, { retryable: true, code: 'TIMEOUT' })), m.timeout_ms); });
+        // The monitor's timeout covers the address lookup too: it races the same deadline, and the
+        // connection gets only what the lookup left.
+        const vetted = await (m.origin === 'env' ? this.trusted : this.guard).resolve(m.url, { signal: AbortSignal.timeout(m.timeout_ms) })
+          .catch((/** @type {{ code?: string }} */ err) => { throw err.code === 'TIMEOUT' ? new CallError(`timed out after ${m.timeout_ms}ms resolving the address`, { retryable: true, code: 'TIMEOUT' }) : err; });
+        const left = Math.max(0, Math.floor(m.timeout_ms - (performance.now() - started)));
+        const hard = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new CallError(`timed out after ${m.timeout_ms}ms`, { retryable: true, code: 'TIMEOUT' })), left); });
         r = await Promise.race([m.kind === 'tcp' ? this.#tcp(vetted, m.timeout_ms) : m.kind === 'tls' ? this.#tls(vetted, m) : this.#http(vetted, m), hard]);
       } catch (err) {
         r = { ok: false, status: null, error: String(/** @type {Error} */ (err).message ?? err).slice(0, 300) };

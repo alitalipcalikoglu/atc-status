@@ -87,12 +87,18 @@ export class MonitorAlerts {
       ...(i ? { incident: { id: i.id, openedAt: new Date(i.opened_at).toISOString(), closedAt: i.closed_at === null ? null : new Date(i.closed_at).toISOString(), cause: i.cause, failures: Number(i.failures) } } : {}),
       ...(subject.certificate ? { certificate: { expiresAt: subject.certificate.expiresAt === null ? null : new Date(subject.certificate.expiresAt).toISOString(), warning: subject.certificate.warning } } : {}),
     });
-    const vetted = await /** @type {NetGuard} */ (this.guard).resolve(url);
+    // One budget for the post: the address lookup races it and its time is taken from the request.
+    const started = performance.now();
+    const vetted = await /** @type {NetGuard} */ (this.guard).resolve(url, { signal: AbortSignal.timeout(hook.timeoutMs) })
+      .catch((/** @type {{ code?: string }} */ err) => { throw err.code === 'TIMEOUT' ? new Error(`receiver timed out after ${hook.timeoutMs}ms resolving the address`) : err; });
+    const left = Math.floor(hook.timeoutMs - (performance.now() - started));
+    if (left <= 0) throw new Error(`receiver timed out after ${hook.timeoutMs}ms resolving the address`);
     const signature = Signer.sign(body, Math.floor(this.now() / 1000), [hook.secret], { method: 'POST', path: `${vetted.url.pathname}${vetted.url.search}` });
     const key = `atc-status:${m.id}:${event}:${i?.id ?? subject.certificate?.expiresAt ?? ''}`;
     try {
-      await this.send(vetted, 'POST', { 'content-type': 'application/json', 'user-agent': 'atc-status/1.0', [MonitorAlerts.HEADER]: signature, 'idempotency-key': key, 'content-length': String(Buffer.byteLength(body)) }, body, hook.timeoutMs, 'receiver');
+      await this.send(vetted, 'POST', { 'content-type': 'application/json', 'user-agent': 'atc-status/1.0', [MonitorAlerts.HEADER]: signature, 'idempotency-key': key, 'content-length': String(Buffer.byteLength(body)) }, body, left, 'receiver');
     } catch (err) {
+      if (err instanceof CallError && err.code === 'TIMEOUT') throw new Error(`receiver timed out after ${hook.timeoutMs}ms`);
       throw err instanceof CallError ? new Error(err.message) : err;
     }
   }
