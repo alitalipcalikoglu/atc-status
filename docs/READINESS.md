@@ -75,6 +75,10 @@ backup time closes at the next passing check.
 `status_monitor_up{monitor}`, `status_check_latency_ms{monitor}`, `status_incident_open{monitor}`,
 `status_subscriber_mail_pending`, `status_subscriber_mail_total{result}`, `status_process_uptime_seconds`.
 
+`audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending` and
+`audit_forward_refused_status` cover audit forwarding (process-local, reset on restart):
+alert on a rising `dropped`, a `pending` that does not drain or a non-zero `refused_status`.
+
 ## Logging / tracing
 Fastify request logs with request id and trace context, `authorization` redacted; incidents
 opening and closing are logged.

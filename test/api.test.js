@@ -40,6 +40,7 @@ test('API: monitors, check now, checks, incidents, stats, metrics', async (t) =>
   const older = JSON.parse((await app.inject({ url: `/v1/monitors/shop/checks?limit=1&cursor=${checks.nextCursor}`, headers: a })).body);
   assert.deepEqual([older.items[0].ok, older.nextCursor], [false, null]);
   assert.equal(JSON.parse((await app.inject({ url: '/v1/stats', headers: a })).body).up, 1);
+  assert.match((await app.inject({ url: '/metrics', headers: bearer(READ_KEY) })).body, /^audit_forward_refused_status 0$/m);
   assert.match((await app.inject({ url: '/metrics', headers: bearer(READ_KEY) })).body, /status_monitor_up\{monitor="shop"\} 1/);
   assert.equal((await app.inject({ url: '/v1/monitors/nope', headers: a })).statusCode, 404);
   assert.equal((await app.inject({ method: 'DELETE', url: '/v1/monitors/shop', headers: a })).statusCode, 204);
