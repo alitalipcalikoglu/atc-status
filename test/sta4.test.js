@@ -97,14 +97,15 @@ test('incident updates: written updates appear on the public page; resolved clos
   const [open] = s.store.openAll();
   const subMail = /** @type {string} */ (mails.find((m) => m.startsWith('sub:opened:reader@example.com:')));
   assert.ok(subMail, 'the subscriber was told');
-  await s.service.updateIncident(open.id, { status: 'identified', message: 'A bad deploy; rolling back.' }, 'ops');
+  s.service.updateIncident(open.id, { status: 'identified', message: 'A bad deploy; rolling back.' }, 'ops');
   let page = /** @type {any} */ (s.service.publicSummary());
   assert.deepEqual(page.incidents[0].updates.map((/** @type {any} */ u) => [u.status, u.message]), [['identified', 'A bad deploy; rolling back.']]);
-  await s.service.updateIncident(open.id, { status: 'resolved', message: 'Fixed.' }, 'ops');
+  s.service.updateIncident(open.id, { status: 'resolved', message: 'Fixed.' }, 'ops');
   assert.notEqual(s.store.incident(open.id)?.closed_at, null, 'resolved closes the incident');
+  await s.outbox.idle();
   assert.ok(mails.includes('alert:closed'));
   await s.mailer.idle();
-  await assert.rejects(s.service.updateIncident('inc_x', { status: 'monitoring', message: 'x' }, 'ops'), code('INCIDENT_NOT_FOUND'));
+  assert.throws(() => s.service.updateIncident('inc_x', { status: 'monitoring', message: 'x' }, 'ops'), code('INCIDENT_NOT_FOUND'));
 
   const subMails = mails.filter((m) => m.startsWith('sub:'));
   assert.deepEqual(subMails.map((m) => m.split(':').slice(3).join(':')), [subMails[0].split(':').slice(3).join(':'), subMails[0].split(':').slice(3).join(':')], 'the unsubscribe link stays the same in every mail');

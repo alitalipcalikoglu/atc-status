@@ -314,7 +314,7 @@ export class StatusApi {
     });
 
     api.post('/incidents/:id/updates', { config: { idempotent: true, audit: AuditClient.route('atc-status.incident.update', (r) => ({ type: 'incident', id: mid(r) }), (r) => ({ status: /** @type {any} */ (r.body).status })) }, ...write, schema: { params: Schemas.incidentParams, body: Schemas.incidentUpdate } }, async (request, reply) => {
-      const r = await s.updateIncident(mid(request), /** @type {any} */ (request.body), request.apiKey.id);
+      const r = s.updateIncident(mid(request), /** @type {any} */ (request.body), request.apiKey.id);
       return reply.code(201).send({ incident: Views.incident(r.incident, s.now()), updates: r.updates.map(Views.update) });
     });
 
@@ -387,6 +387,7 @@ export class StatusApi {
         ...AuditMetrics.lines(this.audit),
         ...(this.publisher?.metricLines() ?? []),
         ...(this.heartbeat?.metricLines() ?? []),
+        ...s.outbox.metricLines(),
         ...(this.mailer?.metricLines() ?? []),
         '# HELP status_alerts_open Alerts that are not acknowledged yet, by severity.',
         '# TYPE status_alerts_open gauge',

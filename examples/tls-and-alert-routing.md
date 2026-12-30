@@ -26,11 +26,11 @@ st -X PUT $STATUS/v1/monitors/shop-api -d '{
 
 - `emails` replace `ALERT_EMAILS` for this monitor (at most 10; empty list = `ALERT_EMAILS`). `"alerts": null` goes back to the global recipients.
 - `severity: "down_only"` sends only the "down" alert: no recovery mail, no certificate warning.
-- E-mail and webhook go out at the same time. A failure lands in the incident's `notifyError`, e.g. `opened: webhook: receiver responded 500`.
+- E-mail and webhook go out at the same time. A failure lands in the incident's `notifyError`, e.g. `opened: webhook: receiver responded 500`, and that channel is retried on its own ([alerts.md](alerts.md)) until it succeeds.
 
 ## The webhook
 
-Needs `ALERT_WEBHOOK_SECRET` (>= 32 chars) and `ALERT_WEBHOOK_ALLOWED_HOSTS=hooks.example.com`. A URL on another host, a non-https URL (unless `ALLOW_INSECURE_URLS=true`) or any URL while the secret is unset is `400 TARGET_NOT_ALLOWED`. The resolved address must be public unless `ALERT_WEBHOOK_ALLOW_PRIVATE=true`; it is pinned, redirects are not followed, `ALERT_WEBHOOK_TIMEOUT_MS` (5 s) bounds a delivery, and there are no retries.
+Needs `ALERT_WEBHOOK_SECRET` (>= 32 chars) and `ALERT_WEBHOOK_ALLOWED_HOSTS=hooks.example.com`. A URL on another host, a non-https URL (unless `ALLOW_INSECURE_URLS=true`) or any URL while the secret is unset is `400 TARGET_NOT_ALLOWED`. The resolved address must be public unless `ALERT_WEBHOOK_ALLOW_PRIVATE=true`; it is pinned, redirects are not followed, `ALERT_WEBHOOK_TIMEOUT_MS` (5 s) bounds an attempt. A failed delivery is retried after 30 s, 1 and 5 minutes, then every 15 minutes for up to three days with the same body and `Idempotency-Key` (the signature is made anew); `400`, `410`, `413` and `422` end it. The alerts of one incident arrive in order.
 
 ```http
 POST /status?team=shop HTTP/1.1

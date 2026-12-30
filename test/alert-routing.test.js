@@ -56,8 +56,7 @@ test('per-monitor routing: own recipients, down_only, signed v2 webhook; failure
   s.service.put('quiet', { url: 'https://quiet.example.com/', failThreshold: 1, alerts: { severity: 'down_only' } }, 'x');
   s.service.put('plain', { url: 'https://plain.example.com/', failThreshold: 1 }, 'x');
   for (const u of [url, 'https://quiet.example.com/', 'https://plain.example.com/']) s.checker.results.set(u, [FAIL, OK]);
-  for (const id of ['api', 'quiet', 'plain']) await s.service.checkNow(id);
-  for (const id of ['api', 'quiet', 'plain']) await s.service.checkNow(id);
+  for (let i = 0; i < 2; i++) { for (const id of ['api', 'quiet', 'plain']) await s.service.checkNow(id); await s.outbox.idle(); }
   assert.deepEqual(mails.sort(), ['closed:api:team@example.com,lead@example.com', 'closed:plain:GLOBAL', 'opened:api:team@example.com,lead@example.com', 'opened:plain:GLOBAL', 'opened:quiet:GLOBAL'], 'own recipients; no recovery mail for down_only; the others go to ALERT_EMAILS');
   assert.deepEqual(r.got.map((g) => JSON.parse(g.body).type), ['incident.opened', 'incident.closed']);
   const first = r.got[0];
@@ -69,6 +68,7 @@ test('per-monitor routing: own recipients, down_only, signed v2 webhook; failure
   r.fail();
   s.checker.results.set(url, [FAIL]);
   await s.service.checkNow('api');
+  await s.outbox.idle();
   const [open] = s.store.openAll().filter((i) => i.monitor === 'api');
   assert.match(String(open.notify_error), /^opened: webhook: receiver responded 500/, 'the mail went out, the webhook failure is recorded');
   s.service.put('api', { alerts: null }, 'x');

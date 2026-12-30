@@ -78,7 +78,7 @@ test('migration v4: stored unsubscribe tokens are removed, queued mails survive,
   v3.raw.prepare("INSERT INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at) VALUES (?, 'incident', '{}', 'k1', 5, 5)").run('sub_000000aaaaaaaaaaaaaaaa');
   v3.close();
   const db = new Database(path, { backupDir: dir });
-  assert.equal(db.schemaVersion, 4);
+  assert.equal(db.schemaVersion, 5);
   const row = /** @type {any} */ (db.raw.prepare('SELECT * FROM subscribers').get());
   assert.deepEqual([row.id, row.email, row.confirmed_at, row.monitors, row.digest, 'unsub_hash' in row], ['sub_000000aaaaaaaaaaaaaaaa', 'old@example.com', 1, '["api"]', 'daily', false]);
   assert.deepEqual(/** @type {any} */ ({ ...db.raw.prepare('SELECT subscriber, idem_key FROM subscriber_mails').get() }), { subscriber: 'sub_000000aaaaaaaaaaaaaaaa', idem_key: 'k1' }, 'the queued mail is not cascaded away');

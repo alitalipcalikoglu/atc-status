@@ -8,6 +8,7 @@ export class StatusStore {
   /** @param {import('../db.js').Database} db */
   constructor(db) {
     const raw = db.raw;
+    this.db = db;
     this.raw = raw;
     this.stmt = {
       monitor: raw.prepare('SELECT * FROM monitors WHERE id = ?'),
@@ -73,6 +74,16 @@ export class StatusStore {
       mailDone: raw.prepare('DELETE FROM subscriber_mails WHERE seq = ?'),
       mailRetry: raw.prepare('UPDATE subscriber_mails SET next_at = ? WHERE seq = ?'),
       mailPending: raw.prepare('SELECT COUNT(*) AS n FROM subscriber_mails'),
+      deliveryAdd: raw.prepare('INSERT OR IGNORE INTO alert_deliveries (channel, subject, event, payload, idem_key, next_at, created_at) VALUES (:channel, :subject, :event, :payload, :key, :at, :at)'),
+      // An alert waits for the earlier ones of its subject on the same channel: "recovered" never overtakes "down".
+      deliveryClaim: raw.prepare(`UPDATE alert_deliveries SET next_at = ?, attempts = attempts + 1 WHERE seq = (
+        SELECT d.seq FROM alert_deliveries d WHERE d.next_at <= ? AND NOT EXISTS (SELECT 1 FROM alert_deliveries e WHERE e.subject = d.subject AND e.channel = d.channel AND e.seq < d.seq)
+        ORDER BY d.next_at, d.seq LIMIT 1) RETURNING *`),
+      deliverySupersede: raw.prepare('DELETE FROM alert_deliveries WHERE subject = ? AND channel = ? AND event = ? AND seq NOT IN (SELECT value FROM json_each(?))'),
+      deliveryDone: raw.prepare('DELETE FROM alert_deliveries WHERE seq = ?'),
+      deliveryRetry: raw.prepare('UPDATE alert_deliveries SET next_at = ? WHERE seq = ?'),
+      deliveryPending: raw.prepare('SELECT COUNT(*) AS n FROM alert_deliveries'),
+      deliveryPrune: raw.prepare('DELETE FROM alert_deliveries WHERE created_at < ?'),
       setting: raw.prepare('SELECT value FROM settings WHERE name = ?'),
       settingInit: raw.prepare('INSERT OR IGNORE INTO settings (name, value) VALUES (?, ?)'),
       postmortem: raw.prepare('UPDATE incidents SET postmortem = ?, postmortem_at = ? WHERE id = ?'),
@@ -85,6 +96,9 @@ export class StatusStore {
       subPrune: raw.prepare('DELETE FROM subscribers WHERE confirmed_at IS NULL AND created_at < ?'),
     };
   }
+
+  /** Run `fn` in a write transaction, or in the one already open. @template T @param {() => T} fn @returns {T} */
+  transaction(fn) { return this.db.inTransaction ? fn() : this.db.transaction(fn); }
 
   /** @param {string} id @returns {MonitorRow|undefined} */
   monitor(id) { return /** @type {any} */ (this.stmt.monitor.get(id)); }
@@ -112,15 +126,10 @@ export class StatusStore {
    * @param {string} monitor @param {number} at @param {import('../types.js').CheckResult} r @param {number} failures
    */
   record(monitor, at, r, failures) {
-    this.raw.exec('BEGIN IMMEDIATE');
-    try {
+    this.transaction(() => {
       this.stmt.insertCheck.run(monitor, at, r.ok ? 1 : 0, r.status, r.latencyMs, r.error);
       this.stmt.result.run(failures, at, r.ok ? 1 : 0, r.status, r.latencyMs, r.error, r.warning ?? null, r.certExpiresAt ?? null, monitor);
-      this.raw.exec('COMMIT');
-    } catch (err) {
-      this.raw.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   /** Newest first. @param {string} monitor @param {number} before @param {number} limit @returns {CheckRow[]} */
@@ -221,16 +230,11 @@ export class StatusStore {
    * @param {string} id @param {MaintenanceRow|null} next
    */
   maintRoll(id, next) {
-    this.raw.exec('BEGIN IMMEDIATE');
-    try {
+    return this.transaction(() => {
       const linked = Number(this.stmt.maintNext.run(next?.id ?? '-', id).changes) === 1;
       if (linked && next) this.maintInsert(next);
-      this.raw.exec('COMMIT');
       return linked;
-    } catch (err) {
-      this.raw.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
   /** Windows overlapping [from, to). @param {number} from @param {number} to @returns {{ starts_at: number, ends_at: number, monitors: string|null }[]} */
   maintOverlapping(from, to) { return /** @type {any} */ (this.stmt.maintOverlapping.all(from, to)); }
@@ -302,6 +306,20 @@ export class StatusStore {
   /** @param {number} seq @param {number} at */
   mailRetry(seq, at) { this.stmt.mailRetry.run(at, seq); }
   mailPending() { return Number(this.stmt.mailPending.get()?.n ?? 0); }
+
+  /** Queue an operator alert unless the same one is queued. @param {{ channel: 'email'|'webhook', subject: string, event: string, payload: string, key: string, at: number }} d */
+  deliveryAdd(d) { return Number(this.stmt.deliveryAdd.run(d).changes) === 1; }
+  /** Lease the next due operator alert until `leaseUntil`. @param {number} now @param {number} leaseUntil @returns {import('../types.js').AlertDeliveryRow|undefined} */
+  deliveryClaim(now, leaseUntil) { return /** @type {any} */ (this.stmt.deliveryClaim.get(leaseUntil, now)); }
+  /** Drop a waiting alert a later one makes pointless, unless it is being sent. @param {string} subject @param {string} channel @param {string} event @param {number[]} sending */
+  deliverySupersede(subject, channel, event, sending) { this.stmt.deliverySupersede.run(subject, channel, event, JSON.stringify(sending)); }
+  /** @param {number} seq */
+  deliveryDone(seq) { this.stmt.deliveryDone.run(seq); }
+  /** @param {number} seq @param {number} at */
+  deliveryRetry(seq, at) { this.stmt.deliveryRetry.run(at, seq); }
+  deliveryPending() { return Number(this.stmt.deliveryPending.get()?.n ?? 0); }
+  /** @param {number} cutoff */
+  deliveryPrune(cutoff) { return Number(this.stmt.deliveryPrune.run(cutoff).changes); }
 
   /** @param {string} name @returns {string|undefined} */
   setting(name) { return /** @type {string|undefined} */ (this.stmt.setting.get(name)?.value); }

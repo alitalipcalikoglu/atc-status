@@ -31,7 +31,7 @@ Fails when the handshake or chain validation fails (`certificate rejected: ...`)
 For things nobody can poll: a nightly cron job, a backup script.
 
 ```bash
-st -X PUT $STATUS/v1/monitors/nightly-backup -d '{"kind":"heartbeat","name":"Nightly backup","intervalSec":86400,"graceSec":3600,"failThreshold":1}'
+st -X PUT $STATUS/v1/monitors/nightly-backup -d '{"kind":"heartbeat","name":"Nightly backup","intervalSec":86400,"graceSec":3600}'
 ```
 
 ```json
@@ -47,7 +47,7 @@ curl -fsS -X POST https://status.example.com/v1/ping/nightly-backup/9d1c4e0b7a3f
 
 No API key; the token in the path is the credential. `204` when recorded, `404` for a wrong token, an unknown monitor and a paused one alike. The monitor is up while the last ping is younger than `intervalSec + graceSec`; a monitor never pinged is judged from its creation. A ping on a monitor with an open incident closes it at once.
 
-`PUT` with `{"rotateToken":true}` issues a new token (the old one stops working). A heartbeat is noticed up to one interval late: the check runs every `intervalSec`.
+`PUT` with `{"rotateToken":true}` issues a new token (the old one stops working). A missed ping opens the incident as soon as `intervalSec + graceSec` have passed since the last one (within `TICK_MS`): `failThreshold` is 1 for a heartbeat unless you set it. A higher value waits one more whole `intervalSec` per step.
 
 ## The dead man's switch of the status service
 

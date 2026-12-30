@@ -18,10 +18,11 @@ SQLite at `DB_PATH` (`./data/status.db`; Docker `/data/status.db`), WAL. Tables:
 a partial unique index allows one open incident per monitor; optional post-mortem), `alerts`, `maintenance`
 (recurrence, series links), `incident_updates`, `subscribers` (preferences, digest state, SHA-256 of an
 unsubscribe token only), `subscriber_mails` (the subscriber mail queue), `settings` (the subscriber link
-key when `SUBSCRIBER_LINK_SECRET` is not set). Migrations: 3 so far (v1 all tables, v2 the subscriber
+key when `SUBSCRIBER_LINK_SECRET` is not set). Migrations: 5 so far (v1 all tables, v2 the subscriber
 notification columns, v3 recurring maintenance, TLS warning and alert routing columns, post-mortems,
 subscriber preferences and the mail queue; right after it the stored plaintext unsubscribe tokens are
-replaced by their SHA-256 in place, with `secure_delete`), by `user_version`, snapshot before upgrading, no
+replaced by their SHA-256 in place, with `secure_delete`; v4 HMAC links only; v5 the operator alert queue
+`alert_deliveries`, `failThreshold` 1 for heartbeats that had the old default 2, a covering index for uptime), by `user_version`, snapshot before upgrading, no
 down migrations.
 
 ## Health / readiness
@@ -30,10 +31,10 @@ state and whether alerts are enabled. A failure answers `503 { status: 'unavaila
 is not ready' }` and logs the cause (never returned: the route needs no credentials).
 
 ## Graceful shutdown
-`SIGTERM`: no new checks, the subscriber mail queue and the digest worker claim nothing more, HTTP
-drains, running checks finish (each bounded by its timeout, at most 60 s) with the alert they deliver
-(e-mail and monitor webhook side by side, the longer of `NOTIFY_TIMEOUT_MS` and `ALERT_WEBHOOK_TIMEOUT_MS`)
-while the subscriber mails in flight end (`NOTIFY_TIMEOUT_MS`; queued rows stay for the next start),
+`SIGTERM`: no new checks, the alert queue, the subscriber mail queue and the digest worker claim nothing
+more, HTTP drains, running checks finish (each bounded by its timeout, at most 60 s) while the alerts and
+subscriber mails in flight end (the longer of `NOTIFY_TIMEOUT_MS` and `ALERT_WEBHOOK_TIMEOUT_MS`; queued rows,
+and the alert a last check queues, stay for the next start),
 `publisher.close(publisherCloseMs)` drains the webhook-out events for at most one delivery timeout,
 `audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` (keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is spent) → `audit.close()` (one last request per pending batch, no backoff; what still fails is lost and logged once), database closes. The force-exit budget is derived, not fixed: `Config.forceExitMs` = 60 000 (the
 longest monitor timeout the schema allows) + max(`NOTIFY_TIMEOUT_MS` (10 000, also the bound when alerts are
@@ -52,18 +53,21 @@ Per monitor `timeoutMs` for DNS, connect and response together. Alerts `NOTIFY_T
 webhooks `ALERT_WEBHOOK_TIMEOUT_MS` 5 s.
 
 ## Retry policy
-None inside a check: a failed check counts, the next one runs at the next interval. A failed alert
-(e-mail or webhook) is recorded on the incident (`notifyError`), not retried. Subscriber mails are
+None inside a check: a failed check counts, the next one runs at the next interval. Operator
+alerts (e-mail and webhook) wait in `alert_deliveries` and are retried after 30 s, 1 and 5 minutes, then
+every 15 minutes for up to 72 h; 400, 410, 413 and 422 end them at once. `notifyError` holds the latest
+failure until a delivery succeeds. Subscriber mails are
 retried from the queue after 1, 5, 15 and 60 minutes (five attempts; a 4xx other than 429 is dropped).
 
 ## Background work
 Check loop (`TICK_MS`), retention (hourly), recurring maintenance (every minute: the next occurrence of
-an ended window), subscriber mail queue (polled every 5 s and on enqueue, 4 at once), digest worker (every
+an ended window), operator alert and subscriber mail queues (polled every 5 s and on enqueue, 4 at once each), digest worker (every
 minute, queues daily/weekly digests at `DIGEST_HOUR_UTC`).
 
 ## Idempotency
-One open incident per monitor (enforced by the database). Alerts carry
-`atc-status:<incident>:<opened|closed>` as the notify `Idempotency-Key` header. Monitor PUT is
+One open incident per monitor (enforced by the database). Alerts are
+queued once per incident event and channel and carry `atc-status:<incident>:<opened|closed>` as the notify
+`Idempotency-Key` header, so a retry after a lost answer mails once. Monitor PUT is
 idempotent. Incident updates, maintenance creation and alert acks honour `Idempotency-Key` (core
 `Idempotency`, 24 h, per API key and caller): a repeat replays the first 2xx answer.
 
@@ -73,7 +77,9 @@ backup time closes at the next passing check.
 
 ## Metrics
 `status_monitor_up{monitor}`, `status_check_latency_ms{monitor}`, `status_incident_open{monitor}`,
-`status_subscriber_mail_pending`, `status_subscriber_mail_total{result}`, `status_process_uptime_seconds`.
+`status_subscriber_mail_pending`, `status_subscriber_mail_total{result}`, `status_alert_delivery_pending`,
+`status_alert_delivery_total{result}` (`sent`, `retried`, `failed`, `dropped`; alert on a pending count that
+does not drain, through a channel other than this service), `status_process_uptime_seconds`.
 
 `audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending` and
 `audit_forward_refused_status` cover audit forwarding (process-local, reset on restart):
@@ -103,4 +109,6 @@ check every monitor twice.
 
 ## Known failure modes
 - The checker host loses its network: every monitor fails and incidents open for all of them.
+- atc-notify is down: operator alerts wait and are retried for 72 h; what opened and closed meanwhile sends
+  the recovery mail alone.
 - A slow target holds one of `MAX_CONCURRENT` slots for up to its timeout; others wait.

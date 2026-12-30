@@ -217,5 +217,29 @@ export class Database extends CoreDatabase {
     DROP TABLE subscriber_mails_keep;
     CREATE INDEX subscriber_mails_due ON subscriber_mails (next_at);
     `,
+    `
+    -- Operator alerts (e-mails and monitor webhooks) waiting to be sent: written with the incident or
+    -- alert they belong to (subject), leased like the subscriber mails, gone once delivered or given up.
+    CREATE TABLE alert_deliveries (
+      seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+      channel     TEXT NOT NULL CHECK (channel IN ('email', 'webhook')),
+      subject     TEXT NOT NULL,
+      event       TEXT NOT NULL CHECK (event IN ('opened', 'closed', 'tls_expiring', 'alert')),
+      payload     TEXT NOT NULL,
+      idem_key    TEXT NOT NULL UNIQUE,
+      attempts    INTEGER NOT NULL DEFAULT 0,
+      next_at     INTEGER NOT NULL,
+      created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX alert_deliveries_due ON alert_deliveries (next_at);
+    CREATE INDEX alert_deliveries_subject ON alert_deliveries (subject, channel, seq);
+
+    -- One missed ping is a loss: a second one is a whole interval later (a day, for a nightly job).
+    UPDATE monitors SET fail_threshold = 1 WHERE kind = 'heartbeat' AND fail_threshold = 2;
+
+    -- The uptime figures of the public page are answered from the index alone.
+    DROP INDEX checks_monitor;
+    CREATE INDEX checks_monitor ON checks (monitor, at, ok, latency_ms);
+    `,
   ];
 }

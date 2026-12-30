@@ -5,7 +5,6 @@ import { PageCursor } from './page-cursor.js';
 import { StatusError } from './errors.js';
 import { MaintenanceCalendar } from './maintenance-calendar.js';
 import { SubscriberLinks } from './subscriber-links.js';
-import { MonitorAlerts } from '../net/monitor-alerts.js';
 
 /** @typedef {import('../types.js').MonitorRow} MonitorRow */
 /** @typedef {import('../types.js').IncidentRow} IncidentRow */
@@ -30,6 +29,8 @@ export class StatusService {
   /** Characters kept in a post-mortem: printable text, tabs and line breaks. */
   static CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
   static FEED_CACHE_MS = 60_000;
+  /** Default `failThreshold` of a heartbeat: one missed ping is a loss, and the next is a whole interval away. */
+  static HEARTBEAT_FAIL_THRESHOLD = 1;
 
   /**
    * @param {object} deps
@@ -38,21 +39,21 @@ export class StatusService {
    * @param {import('../net/checker.js').Checker} deps.checker
    * @param {import('../net/notifier.js').Notifier|null} [deps.notifier]
    * @param {{ publish: (type: string, data?: unknown) => boolean }} [deps.publisher]
-   * @param {import('./alert-service.js').AlertService|null} [deps.alerts]  Records `tls_expiring` alerts.
-   * @param {MonitorAlerts} [deps.monitorAlerts]  Per-monitor alert delivery; e-mail to ALERT_EMAILS only when omitted.
+   * @param {import('./alert-service.js').AlertService} deps.alerts  Records `tls_expiring` alerts.
+   * @param {import('./alert-outbox.js').AlertOutbox} deps.outbox  The operator alerts on their way out.
    * @param {import('./subscriber-mailer.js').SubscriberMailer|null} [deps.mailer]  The subscriber mail queue.
    * @param {SubscriberLinks} [deps.links]  Subscriber link tokens.
    * @param {() => number} [deps.now]
    * @param {import('../types.js').Logger} [deps.logger]
    */
-  constructor({ config, store, checker, notifier = null, publisher, alerts = null, monitorAlerts, mailer = null, links, now = Date.now, logger }) {
+  constructor({ config, store, checker, notifier = null, publisher, alerts, outbox, mailer = null, links, now = Date.now, logger }) {
     this.config = config;
     this.store = store;
     this.checker = checker;
     this.notifier = notifier;
     this.publisher = publisher ?? { publish: () => false };
     this.alerts = alerts;
-    this.monitorAlerts = monitorAlerts ?? new MonitorAlerts({ notifier, webhook: config.alertWebhook, now });
+    this.outbox = outbox;
     this.mailer = mailer;
     this.links = links ?? SubscriberLinks.from(config, store);
     this.now = now;
@@ -135,12 +136,13 @@ export class StatusService {
     const route = body.alerts === undefined ? existing?.alert_route ?? null : this.#alertRoute(body.alerts);
     const d = StatusService.DEFAULTS;
     const now = this.now();
+    const grace = kind === 'heartbeat' ? body.graceSec ?? existing?.grace_sec ?? d.graceSec : null;
     const interval = body.intervalSec ?? existing?.interval_sec ?? d.intervalSec;
     const timeout = body.timeoutMs ?? existing?.timeout_ms ?? d.timeoutMs;
     if (kind !== 'heartbeat' && timeout > interval * 1000) throw new StatusError('INVALID_ARGUMENT', 'timeoutMs must not exceed the interval');
     const paused = body.paused ?? (existing ? existing.paused === 1 : d.paused);
-    // Check soon after creating, unpausing or changing what or how often to check. A heartbeat is judged one interval after creation instead.
-    const reschedule = !existing || (existing.paused === 1 && !paused) || (body.url !== undefined && body.url !== existing.url) || interval !== existing.interval_sec;
+    // Check soon after creating, unpausing or changing what or how often to check. A heartbeat gets a full interval and its grace first.
+    const reschedule = !existing || (existing.paused === 1 && !paused) || (body.url !== undefined && body.url !== existing.url) || interval !== existing.interval_sec || (grace !== null && grace !== existing.grace_sec);
     const token = kind === 'heartbeat' && (!existing || body.rotateToken) ? randomBytes(20).toString('hex') : null;
     /** @type {MonitorRow} */
     const m = /** @type {any} */ ({
@@ -154,15 +156,15 @@ export class StatusService {
       method: body.method ?? existing?.method ?? d.method,
       expect_text: body.expectText === undefined ? existing?.expect_text ?? null : body.expectText,
       warn_days: kind === 'tls' ? (body.warnDays === undefined ? existing?.warn_days ?? null : body.warnDays) : null,
-      grace_sec: kind === 'heartbeat' ? body.graceSec ?? existing?.grace_sec ?? d.graceSec : null,
+      grace_sec: grace,
       ping_hash: token ? StatusService.hashToken(token) : existing?.ping_hash ?? null,
       interval_sec: interval,
       timeout_ms: timeout,
       expect_status: body.expectStatus ? JSON.stringify([...new Set(body.expectStatus)].sort((a, b) => a - b)) : existing?.expect_status ?? JSON.stringify(d.expectStatus),
-      fail_threshold: body.failThreshold ?? existing?.fail_threshold ?? d.failThreshold,
+      fail_threshold: body.failThreshold ?? existing?.fail_threshold ?? (kind === 'heartbeat' ? StatusService.HEARTBEAT_FAIL_THRESHOLD : d.failThreshold),
       public: (body.public ?? (existing ? existing.public === 1 : d.public)) ? 1 : 0,
       paused: paused ? 1 : 0,
-      next_at: reschedule ? (kind === 'heartbeat' ? now + (interval + (body.graceSec ?? d.graceSec)) * 1000 : now) : /** @type {MonitorRow} */ (existing).next_at,
+      next_at: reschedule ? (grace === null ? now : StatusService.#pingDeadline(now, interval, grace)) : /** @type {MonitorRow} */ (existing).next_at,
       updated_at: now,
       alert_route: route,
     });
@@ -184,7 +186,7 @@ export class StatusService {
     for (const e of emails) if (!StatusService.EMAIL.test(e)) throw new StatusError('INVALID_ARGUMENT', `alerts.emails entry "${e}" is not an e-mail address`);
     const webhookUrl = input.webhookUrl ?? null;
     if (webhookUrl !== null) {
-      const problem = this.monitorAlerts.problem(webhookUrl);
+      const problem = this.outbox.webhooks.problem(webhookUrl);
       if (problem) throw new StatusError('TARGET_NOT_ALLOWED', problem);
     }
     return JSON.stringify({ emails, webhookUrl, severity: input.severity ?? 'all' });
@@ -209,10 +211,32 @@ export class StatusService {
     if (this.store.openOf(id)) await this.#run(this.get(id));
   }
 
+  /** Whether MONITOR_SEEDS still lists the monitor; one it no longer lists can be deleted. @param {MonitorRow} m */
+  seeded(m) {
+    return m.origin === 'env' && this.config.seeds.some((s) => m.id === `${s.id}-health` || m.id === `${s.id}-ready`);
+  }
+
+  /** The first moment a ping expected since `from` counts as missed. @param {number} from @param {number} intervalSec @param {number} graceSec */
+  static #pingDeadline(from, intervalSec, graceSec) {
+    return from + (intervalSec + graceSec) * 1000 + 1;
+  }
+
+  /**
+   * When to check a monitor again: one interval from now. A heartbeat is looked at sooner when its ping is
+   * overdue sooner, or a loss would be seen up to an interval late (a day, for a nightly job).
+   * @param {MonitorRow} m @param {number} now
+   */
+  static #nextCheck(m, now) {
+    const next = now + m.interval_sec * 1000;
+    if (m.kind !== 'heartbeat') return next;
+    const deadline = StatusService.#pingDeadline(m.last_ping_at ?? m.created_at, m.interval_sec, m.grace_sec ?? 0);
+    return deadline > now ? Math.min(next, deadline) : next;
+  }
+
   /** @param {string} id */
   delete(id) {
     const m = this.get(id);
-    if (m.origin === 'env') throw new StatusError('INVALID_STATE', 'this monitor comes from MONITOR_SEEDS and would come back on restart; pause it instead');
+    if (this.seeded(m)) throw new StatusError('INVALID_STATE', 'this monitor comes from MONITOR_SEEDS and would come back on restart; pause it, or remove it there first');
     this.store.delete(id);
     this.#changed();
   }
@@ -234,7 +258,7 @@ export class StatusService {
     const started = [];
     for (const m of this.store.due(now, free + this.inFlight.size)) {
       if (started.length >= free) break;
-      if (this.inFlight.has(m.id) || !this.store.claim(m, now + m.interval_sec * 1000)) continue;
+      if (this.inFlight.has(m.id) || !this.store.claim(m, StatusService.#nextCheck(m, now))) continue;
       started.push(this.#run(m).catch((err) => this.logger?.error({ err, monitor: m.id }, 'check failed to run')));
     }
     return Promise.all(started);
@@ -360,17 +384,20 @@ export class StatusService {
    * A written update on an incident. `resolved` on an open incident closes it.
    * @param {string} id @param {{ status: 'investigating'|'identified'|'monitoring'|'resolved', message: string }} input @param {string} by
    */
-  async updateIncident(id, input, by) {
+  updateIncident(id, input, by) {
     const incident = this.store.incident(id);
     if (!incident) throw new StatusError('INCIDENT_NOT_FOUND', `no incident "${id}"`);
     const now = this.now();
-    this.store.addUpdate(id, now, input.status, input.message, by);
-    if (input.status === 'resolved' && incident.closed_at === null && this.store.closeIncident(id, now)) {
+    const m = input.status === 'resolved' && incident.closed_at === null ? this.store.monitor(incident.monitor) : undefined;
+    const announce = this.store.transaction(() => {
+      this.store.addUpdate(id, now, input.status, input.message, by);
+      if (!m || !this.store.closeIncident(id, now)) return null;
       // Resolved by hand: the failure streak starts over, so the next failed check does not reopen an incident at once.
-      this.store.resetFailures(incident.monitor);
-      const m = this.store.monitor(incident.monitor);
-      if (m) await this.#notify('closed', /** @type {IncidentRow} */ (this.store.incident(id)), m);
-    }
+      this.store.resetFailures(m.id);
+      return this.#record('closed', id, m);
+    });
+    announce?.();
+    this.#sendQueued();
     this.#changed();
     return { incident: /** @type {IncidentRow} */ (this.store.incident(id)), updates: this.store.updates(id) };
   }
@@ -422,6 +449,8 @@ export class StatusService {
     } catch (err) {
       // atc-notify's per-recipient hourly limit: the address is being hammered; answer as if sent, send nothing more.
       if (/** @type {{ status?: number }} */ (err).status === 429) return;
+      // No mail went out: the next try must not be taken for a repeat within CONFIRM_RESEND_MS.
+      this.store.subscriberToken(/** @type {import('../types.js').SubscriberRow} */ (this.store.subscriberByEmail(address)).id, StatusService.hashToken(token), 0);
       throw err;
     }
   }
@@ -496,11 +525,12 @@ export class StatusService {
       subscribers: this.store.subscribersPrune(now - 12 * StatusService.CONFIRM_RESEND_MS),
       checks: this.store.pruneChecks(now - this.config.limits.checkRetentionDays * StatusService.DAY),
       incidents: this.store.pruneIncidents(now - this.config.limits.incidentRetentionDays * StatusService.DAY),
+      deliveries: this.outbox.prune(),
       alerts: this.store.alertsPrune(now - this.config.limits.incidentRetentionDays * StatusService.DAY),
     };
   }
 
-  /** Resolves when every running check (and the alert it is delivering) has finished. */
+  /** Resolves when every running check has finished. */
   async idle() {
     await Promise.allSettled([...this.inFlight.values()]);
   }
@@ -627,7 +657,7 @@ export class StatusService {
     const p = (async () => {
       try {
         const result = await this.checker.check(m);
-        await this.#apply(m.id, result);
+        this.#apply(m.id, result);
         return result;
       } finally {
         this.inFlight.delete(m.id);
@@ -638,60 +668,77 @@ export class StatusService {
   }
 
   /** @param {string} id @param {CheckResult} r */
-  async #apply(id, r) {
+  #apply(id, r) {
     const m = this.store.monitor(id);
     if (!m) return; // deleted while the check ran
     const at = this.now();
     const failures = r.ok ? 0 : m.consecutive_failures + 1;
-    this.store.record(id, at, r, failures);
-    const open = this.store.openOf(id);
-    /** @type {Promise<void>[]} */
-    const alerts = [];
-    if (r.ok && open) {
-      if (this.store.closeIncident(open.id, at)) alerts.push(this.#notify('closed', /** @type {IncidentRow} */ (this.store.incident(open.id)), m));
-    } else if (!r.ok && open) {
-      this.store.failIncident(open.id, String(r.error));
-    } else if (!r.ok && failures >= m.fail_threshold && !this.maintenanceOf(id, at)) {
-      const incidentId = Ids.create('inc', at);
-      this.store.openIncident(incidentId, id, at, String(r.error), failures);
-      alerts.push(this.#notify('opened', /** @type {IncidentRow} */ (this.store.incident(incidentId)), m));
-    }
-    if (r.ok && r.warning && r.certFingerprint && r.certFingerprint !== m.tls_alerted) alerts.push(this.#tlsExpiring(m, r));
-    this.#changed();
-    // A recovery and a certificate warning can come from the same check; they go out together.
-    await Promise.all(alerts);
+    const before = this.#shown(m);
+    // The check, the incident and the mails about it are one step: a crash leaves all of them or none.
+    const announce = this.store.transaction(() => {
+      /** @type {(() => void)[]} */
+      const out = [];
+      this.store.record(id, at, r, failures);
+      const open = this.store.openOf(id);
+      if (r.ok && open) {
+        if (this.store.closeIncident(open.id, at)) out.push(this.#record('closed', open.id, m));
+      } else if (!r.ok && open) {
+        this.store.failIncident(open.id, String(r.error));
+      } else if (!r.ok && failures >= m.fail_threshold && !this.maintenanceOf(id, at)) {
+        const incidentId = Ids.create('inc', at);
+        this.store.openIncident(incidentId, id, at, String(r.error), failures);
+        out.push(this.#record('opened', incidentId, m));
+      }
+      if (r.ok && r.warning && r.certFingerprint && r.certFingerprint !== m.tls_alerted) out.push(this.#tlsExpiring(m, r));
+      return out;
+    });
+    for (const f of announce) f();
+    // The page is cached for STATUS_PAGE_CACHE_SEC; only a change visitors should see at once ends that early.
+    if (m.public === 1 && this.#shown(this.get(id)) !== before) this.#changed();
+    this.#sendQueued();
+  }
+
+  /** What the public page says about a monitor, apart from its figures. @param {MonitorRow} m */
+  #shown(m) {
+    return `${this.stateOf(m)}|${this.store.openOf(m.id)?.id ?? ''}`;
+  }
+
+  /** Start on the mails and webhooks that were just committed. */
+  #sendQueued() {
+    this.outbox.kick();
+    this.mailer?.kick();
   }
 
   /**
    * The first check that sees a certificate expiring within its warning days raises one
    * `tls_expiring` alert for that certificate (by fingerprint); a renewed certificate starts over.
-   * @param {MonitorRow} m @param {CheckResult} r
+   * Runs inside the check's transaction.
+   * @param {MonitorRow} m @param {CheckResult} r @returns {() => void} what to do once it is committed
    */
-  async #tlsExpiring(m, r) {
+  #tlsExpiring(m, r) {
     this.store.tlsAlerted(m.id, /** @type {string} */ (r.certFingerprint));
     const certificate = { expiresAt: r.certExpiresAt ?? null, warning: /** @type {string} */ (r.warning) };
-    this.logger?.warn({ monitor: m.id, warning: r.warning }, 'tls certificate expires soon');
-    this.publisher.publish('monitor.tls_expiring', { monitor: m.id, name: m.name, expiresAt: certificate.expiresAt === null ? null : new Date(certificate.expiresAt).toISOString() });
-    const raised = this.alerts ? await this.alerts.raise({ type: 'tls_expiring', data: { id: m.id, name: m.name, warning: r.warning, expiresAt: certificate.expiresAt === null ? null : new Date(certificate.expiresAt).toISOString() }, source: 'atc-status' }, { notify: false }) : null;
-    const alert = raised ? this.store.alert(raised.id) : undefined;
-    const failed = await this.monitorAlerts.deliver('tls_expiring', m, { alert, certificate });
-    if (failed && raised) this.store.alertNotifyError(raised.id, failed);
-    if (failed) this.logger?.warn({ monitor: m.id, error: failed }, 'tls alert delivery failed');
+    const expiresAt = certificate.expiresAt === null ? null : new Date(certificate.expiresAt).toISOString();
+    const { id } = this.alerts.raise({ type: 'tls_expiring', data: { id: m.id, name: m.name, warning: r.warning, expiresAt }, source: 'atc-status' }, { notify: false });
+    this.outbox.queueCertificate(/** @type {import('../types.js').AlertRow} */ (this.store.alert(id)), m, certificate);
+    return () => {
+      this.logger?.warn({ monitor: m.id, warning: r.warning }, 'tls certificate expires soon');
+      this.publisher.publish('monitor.tls_expiring', { monitor: m.id, name: m.name, expiresAt });
+    };
   }
 
-  /** @param {'opened'|'closed'} event @param {IncidentRow} incident @param {MonitorRow} m */
-  async #notify(event, incident, m) {
-    this.logger?.[event === 'opened' ? 'warn' : 'info']({ monitor: m.id, incident: incident.id }, `incident ${event}`);
-    this.publisher.publish(`incident.${event}`, { id: incident.id, monitor: m.id, name: m.name, cause: incident.cause, failures: Number(incident.failures) });
-    // Subscribers of the public page hear about public monitors only. Their mails are queued (one
-    // statement) and sent by the mail queue, never inside the monitor's check slot.
-    if (m.public === 1 && this.subscriptionsEnabled && this.mailer) {
-      try { this.mailer.enqueueIncident(event, incident, m); } catch (err) { this.logger?.error({ err, incident: incident.id }, 'subscriber mails not queued'); }
-    }
-    const failed = await this.monitorAlerts.deliver(event, m, { incident });
-    if (failed) {
-      this.store.setNotifyError(incident.id, `${event}: ${failed}`);
-      this.logger?.warn({ incident: incident.id, error: failed }, 'incident alert failed');
-    }
+  /**
+   * Queue the mails and webhooks about an incident, inside the transaction that opens or closes it.
+   * Subscribers of the public page hear about public monitors only.
+   * @param {'opened'|'closed'} event @param {string} incidentId @param {MonitorRow} m @returns {() => void} what to do once it is committed
+   */
+  #record(event, incidentId, m) {
+    const incident = /** @type {IncidentRow} */ (this.store.incident(incidentId));
+    this.outbox.queueIncident(event, incident, m);
+    if (m.public === 1 && this.subscriptionsEnabled) this.mailer?.enqueueIncident(event, incident, m);
+    return () => {
+      this.logger?.[event === 'opened' ? 'warn' : 'info']({ monitor: m.id, incident: incident.id }, `incident ${event}`);
+      this.publisher.publish(`incident.${event}`, { id: incident.id, monitor: m.id, name: m.name, cause: incident.cause, failures: Number(incident.failures) });
+    };
   }
 }

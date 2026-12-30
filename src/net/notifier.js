@@ -15,7 +15,7 @@ export class Notifier {
   /**
    * @param {'opened'|'closed'} event
    * @param {import('../types.js').IncidentRow} incident
-   * @param {import('../types.js').MonitorRow} monitor
+   * @param {{ id: string, name: string }} monitor
    * @param {string[]} [to]  The monitor's own recipients; ALERT_EMAILS by default.
    */
   async incident(event, incident, monitor, to = this.target.to) {
@@ -41,19 +41,15 @@ export class Notifier {
         },
       }),
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      let message = `atc-notify responded ${res.status}`;
-      try { const j = JSON.parse(text); if (j?.error?.message) message = `atc-notify: ${j.error.message}`; } catch { /* not JSON */ }
-      throw Object.assign(new Error(message), { status: res.status });
-    }
+    if (!res.ok) throw await Notifier.#failure(res);
   }
 
   /** @param {import('../types.js').AlertRow} alert @param {string[]} [to]  ALERT_EMAILS by default. */
   async alert(alert, to = this.target.to) {
     const res = await this.fetch(`${this.target.url}/v1/messages`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${alert.id}` },
+      // A certificate warning can come again while its alert is open: that is another mail.
+      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${alert.id}${alert.count > 1 ? `:${alert.count}` : ''}` },
       redirect: 'error',
       signal: AbortSignal.timeout(this.target.timeoutMs),
       body: JSON.stringify({
@@ -69,7 +65,7 @@ export class Notifier {
         },
       }),
     });
-    if (!res.ok) throw new Error(await Notifier.#reason(res));
+    if (!res.ok) throw await Notifier.#failure(res);
   }
 
   /** @param {string} to @param {string} confirmUrl @param {string} pageTitle */
@@ -139,14 +135,20 @@ export class Notifier {
       signal: AbortSignal.timeout(this.target.timeoutMs),
       body: JSON.stringify({ channel: 'email', template: 'generic', to: [to], data: { locale: 'en', appName: this.target.appName, ...data } }),
     });
-    if (!res.ok) throw Object.assign(new Error(await Notifier.#reason(res)), { status: res.status });
+    if (!res.ok) throw await Notifier.#failure(res);
   }
 
-  /** @param {Response} res */
-  static async #reason(res) {
+  /** What went wrong, with the `status` and the error `code` of the answer. @param {Response} res */
+  static async #failure(res) {
     const text = await res.text().catch(() => '');
-    try { const j = JSON.parse(text); if (j?.error?.message) return `atc-notify: ${j.error.message}`; } catch { /* not JSON */ }
-    return `atc-notify responded ${res.status}`;
+    let message = `atc-notify responded ${res.status}`;
+    /** @type {string|undefined} */ let code;
+    try {
+      const { error } = JSON.parse(text);
+      if (error?.message) message = `atc-notify: ${error.message}`;
+      if (typeof error?.code === 'string') code = error.code;
+    } catch { /* not JSON */ }
+    return Object.assign(new Error(message), { status: res.status, code });
   }
 
   /** @param {number} ms */

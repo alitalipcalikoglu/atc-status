@@ -5,6 +5,7 @@ import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Config } from './config.js';
 import { Database } from './db.js';
 import { OutboundHeartbeat } from './net/outbound-heartbeat.js';
+import { AlertOutbox } from './domain/alert-outbox.js';
 import { AlertService } from './domain/alert-service.js';
 import { StatusService } from './domain/status-service.js';
 import { DigestWorker } from './domain/digest-worker.js';
@@ -33,7 +34,8 @@ export class Application {
     this.store = new StatusStore(this.db);
     const notifier = config.notify ? new Notifier(config.notify) : null;
     const links = SubscriberLinks.from(config, this.store);
-    this.alerts = new AlertService({ config, store: this.store, notifier });
+    this.outbox = new AlertOutbox({ store: this.store, notifier, webhooks: new MonitorAlerts({ webhook: config.alertWebhook }), config });
+    this.alerts = new AlertService({ config, store: this.store, outbox: this.outbox });
     this.mailer = new SubscriberMailer({ store: this.store, notifier, links, config });
     this.service = new StatusService({
       config, store: this.store,
@@ -41,7 +43,7 @@ export class Application {
       notifier,
       publisher: this.publisher,
       alerts: this.alerts,
-      monitorAlerts: new MonitorAlerts({ notifier, webhook: config.alertWebhook }),
+      outbox: this.outbox,
       mailer: this.mailer,
       links,
     });
@@ -74,6 +76,7 @@ export class Application {
     this.app = app;
     this.service.logger = app.log;
     this.alerts.logger = app.log;
+    this.outbox.logger = app.log;
     this.mailer.logger = app.log;
     this.digests.logger = app.log;
     this.service.seed();
@@ -96,10 +99,10 @@ export class Application {
       forceExitMs: config.forceExitMs,
       log: app.log,
       steps: [
-        () => { for (const t of this.timers) clearInterval(t); this.heartbeat?.stop(); this.digests.stop(); this.mailer.stop(); this.service.stopping.abort(); },
+        () => { for (const t of this.timers) clearInterval(t); this.heartbeat?.stop(); this.digests.stop(); this.mailer.stop(); this.outbox.stop(); this.service.stopping.abort(); },
         () => this.app?.close(),
-        // Workers: the running checks (and the alert each may be delivering) and the subscriber mails in flight end side by side.
-        () => Promise.all([this.service.idle(), this.mailer.idle()]),
+        // Workers: the running checks and the alerts and subscriber mails in flight end side by side; what a last check queues waits for the next start.
+        () => Promise.all([this.service.idle(), this.outbox.idle(), this.mailer.idle()]),
         () => this.publisher.close(config.publisherCloseMs),
         async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost'); },
         () => this.audit.close(),
@@ -117,6 +120,7 @@ export class Application {
     this.timers.push(setInterval(() => { this.service.runDue(); }, config.limits.tickMs), setInterval(maintain, Application.MAINTAIN_MS), setInterval(roll, Application.ROLL_MS));
     for (const t of this.timers) t.unref();
     this.heartbeat?.start();
+    if (this.outbox.enabled) this.outbox.start();
     if (this.service.subscriptionsEnabled) {
       this.mailer.start();
       this.digests.start();

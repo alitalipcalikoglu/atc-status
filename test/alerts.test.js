@@ -31,6 +31,7 @@ test('alert hub: signed ops.* events become alerts, the first of a kind is e-mai
   assert.deepEqual([open.count, open.message.includes('count: 5')], [2, true]);
   const backup = delivery('ops.backup.failed', { source: 'atc-auth', error: 'disk full' });
   await t.alerts.receive(backup.body, backup.signature, SCOPE);
+  await t.outbox.idle();
   assert.equal(mails.at(-1)?.startsWith('critical:Backup failed'), true);
   assert.deepEqual(t.store.alertCounts(), { open: 3, critical: 1 });
   t.alerts.ack(open.id, 'console');
@@ -53,7 +54,8 @@ test('alert hub: bad signature, stale timestamp, wrong secret and a disabled hoo
   await assert.rejects(t.alerts.receive(stale.body, stale.signature, SCOPE), code('INVALID_SIGNATURE'));
   const r = await t.alerts.receive(good.body, good.signature, SCOPE);
   assert.equal(r.outcome, 'alerted', 'the alert exists even though the e-mail failed');
-  assert.equal(t.store.alert(/** @type {string} */ (r.id))?.notify_error, 'atc-notify responded 503');
+  await t.outbox.idle();
+  assert.equal(t.store.alert(/** @type {string} */ (r.id))?.notify_error, 'email: atc-notify responded 503');
   const off = testService({}, { now: () => 1_800_000_000_000 });
   await assert.rejects(off.alerts.receive(good.body, good.signature, SCOPE), code('HOOK_DISABLED'));
   assert.equal(AlertService.keyOf({ subscription: 'x' }), 'x');
@@ -95,7 +97,7 @@ test('alert dedupe: an unacknowledged alert absorbs repeats however long it stay
   /** @type {string[]} */ const mails = [];
   const notifier = { incident: async () => {}, alert: async (/** @type {any} */ a) => { mails.push(a.id); } };
   const t = testService({ ALERT_HOOK_SECRET: SECRET, ALERT_DEDUPE_MIN: '15' }, { now: clock.now, notifier });
-  const raise = () => t.alerts.raise({ type: 'ops.backup.stale', data: { source: 'atc-auth' }, source: 'atc-backup' });
+  const raise = async () => { const r = t.alerts.raise({ type: 'ops.backup.stale', data: { source: 'atc-auth' }, source: 'atc-backup' }); await t.outbox.idle(); return r; };
   const first = await raise();
   for (let i = 0; i < 5; i++) { clock.advance(60 * 60_000); assert.equal((await raise()).outcome, 'repeated'); }
   assert.deepEqual([mails.length, t.store.alert(first.id)?.count], [1, 6], 'five hours open: counted, never mailed again (the old window re-mailed every 15 min)');

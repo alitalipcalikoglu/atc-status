@@ -10,8 +10,8 @@ import { StatusError } from './errors.js';
  * type and key is unacknowledged, a repeat only raises its counter, however long it stays open (no
  * second e-mail). After the acknowledgement the next repeat raises a new alert; it is e-mailed
  * unless the previous alert of that type and key was raised less than ALERT_DEDUPE_MIN ago (a
- * flapping source does not mail on every acknowledgement). Alerts are e-mailed to ALERT_EMAILS
- * through atc-notify and stay open until acknowledged. The status service raises `tls_expiring`
+ * flapping source does not mail on every acknowledgement). The mail to ALERT_EMAILS is
+ * queued with the alert ({@link AlertOutbox}); the alert stays open until acknowledged. The status service raises `tls_expiring`
  * here too, and delivers it by the monitor's own routing.
  */
 export class AlertService {
@@ -31,14 +31,14 @@ export class AlertService {
    * @param {object} deps
    * @param {import('../config.js').Config} deps.config
    * @param {import('../store/status-store.js').StatusStore} deps.store
-   * @param {import('../net/notifier.js').Notifier|null} [deps.notifier]
+   * @param {import('./alert-outbox.js').AlertOutbox} deps.outbox
    * @param {() => number} [deps.now]
    * @param {import('../types.js').Logger} [deps.logger]
    */
-  constructor({ config, store, notifier = null, now = Date.now, logger }) {
+  constructor({ config, store, outbox, now = Date.now, logger }) {
     this.config = config;
     this.store = store;
-    this.notifier = notifier;
+    this.outbox = outbox;
     this.now = now;
     this.logger = logger;
   }
@@ -64,10 +64,10 @@ export class AlertService {
 
   /**
    * @param {{ type: string, data: Record<string, any>, source: string }} a
-   * @param {{ notify?: boolean }} [o]  `notify: false`: record only, the caller delivers it.
-   * @returns {Promise<{ outcome: 'alerted'|'repeated', id: string }>}
+   * @param {{ notify?: boolean }} [o]  `notify: false`: record only, the caller queues its delivery.
+   * @returns {{ outcome: 'alerted'|'repeated', id: string }}
    */
-  async raise({ type, data, source }, { notify = true } = {}) {
+  raise({ type, data, source }, { notify = true } = {}) {
     const known = /** @type {Record<string, { severity: 'warning'|'critical', title: string }>} */ (AlertService.KNOWN)[type];
     const severity = known?.severity ?? 'warning';
     const title = known?.title ?? type;
@@ -82,17 +82,14 @@ export class AlertService {
     }
     const previous = this.store.alertLatest(type, key);
     const id = Ids.create('alr', now);
-    this.store.alertInsert({ id, type, key, severity, title, message, data: payload, source, at: now });
-    this.logger?.warn({ alert: id, type, key }, 'alert raised');
     const quiet = notify && previous !== undefined && now - previous.first_at < this.config.alertDedupeMin * 60_000;
-    if (quiet) this.store.alertNotifyError(id, `not e-mailed: the previous ${type} alert for "${key}" was raised less than ALERT_DEDUPE_MIN ago`);
-    if (notify && !quiet && this.notifier) {
-      try { await this.notifier.alert(/** @type {AlertRow} */ (this.store.alert(id))); } catch (err) {
-        const m = err instanceof Error ? err.message : String(err);
-        this.store.alertNotifyError(id, m);
-        this.logger?.warn({ alert: id, error: m }, 'alert e-mail failed');
-      }
-    }
+    this.store.transaction(() => {
+      this.store.alertInsert({ id, type, key, severity, title, message, data: payload, source, at: now });
+      if (quiet) this.store.alertNotifyError(id, `not e-mailed: the previous ${type} alert for "${key}" was raised less than ALERT_DEDUPE_MIN ago`);
+      else if (notify) this.outbox.queueAlert(/** @type {AlertRow} */ (this.store.alert(id)));
+    });
+    this.logger?.warn({ alert: id, type, key }, 'alert raised');
+    if (notify) this.outbox.kick();
     return { outcome: 'alerted', id };
   }
 

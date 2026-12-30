@@ -228,6 +228,19 @@ export {};
  */
 
 /**
+ * @typedef {object} AlertDeliveryRow
+ * @property {number} seq
+ * @property {'email'|'webhook'} channel
+ * @property {string} subject   The incident or alert it is about.
+ * @property {'opened'|'closed'|'tls_expiring'|'alert'} event
+ * @property {string} payload   JSON.
+ * @property {string} idem_key
+ * @property {number} attempts
+ * @property {number} next_at
+ * @property {number} created_at
+ */
+
+/**
  * @typedef {object} AlertWebhook
  * @property {string} secret          ALERT_WEBHOOK_SECRET: signs every delivery (v2).
  * @property {readonly string[]} allowedHosts  ALERT_WEBHOOK_ALLOWED_HOSTS: exact host or parent domain.

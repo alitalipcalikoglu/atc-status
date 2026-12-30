@@ -48,12 +48,10 @@ test('Checker: a lookup inside the budget leaves the rest of it to the check, wh
 test('MonitorAlerts: a webhook DNS lookup that outlives ALERT_WEBHOOK_TIMEOUT_MS fails at the deadline and sends nothing', async () => {
   const s = await slowDns(600);
   try {
-    const alerts = new MonitorAlerts({ notifier: null, webhook: /** @type {any} */ ({ secret: 's'.repeat(32), timeoutMs: 150, allowHttp: true, allowPrivate: true, allowedHosts: ['mon.example'] }), guard: s.guard });
-    const m = row({ name: 'api', alert_route: JSON.stringify({ emails: [], webhookUrl: s.url.replace('/ok', '/hook'), severity: 'all' }) });
+    const alerts = new MonitorAlerts({ webhook: /** @type {any} */ ({ secret: 's'.repeat(32), timeoutMs: 150, allowHttp: true, allowPrivate: true, allowedHosts: ['mon.example'] }), guard: s.guard });
     const started = performance.now();
-    const failed = await alerts.deliver('opened', m, { incident: /** @type {any} */ ({ id: 'inc_1', opened_at: 0, closed_at: null, cause: 'down', failures: 3 }) });
+    await assert.rejects(alerts.post(s.url.replace('/ok', '/hook'), '{}', 'k'), /^Error: receiver timed out after 150ms resolving the address$/);
     const took = performance.now() - started;
-    assert.equal(failed, 'webhook: receiver timed out after 150ms resolving the address');
     assert.ok(took >= 140 && took < 500, `ended at the 150 ms budget, took ${Math.round(took)} ms`);
     await new Promise((res) => setTimeout(res, 650));
     assert.equal(s.hits(), 0);

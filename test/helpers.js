@@ -3,6 +3,7 @@ import { NetGuard } from '@atc-web/atc-service-core/http';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Config } from '../src/config.js';
 import { Database } from '../src/db.js';
+import { AlertOutbox } from '../src/domain/alert-outbox.js';
 import { AlertService } from '../src/domain/alert-service.js';
 import { StatusService } from '../src/domain/status-service.js';
 import { SubscriberLinks } from '../src/domain/subscriber-links.js';
@@ -44,7 +45,7 @@ export function scriptedChecker() {
 
 /**
  * @param {Record<string, string>} [overrides]
- * @param {{ now?: () => number, checker?: any, notifier?: any, publisher?: any, monitorAlerts?: MonitorAlerts, db?: Database }} [o]
+ * @param {{ now?: () => number, checker?: any, notifier?: any, publisher?: any, webhooks?: MonitorAlerts, db?: Database }} [o]
  */
 export function testService(overrides, o = {}) {
   const config = Config.fromEnv(testEnv(overrides));
@@ -53,11 +54,11 @@ export function testService(overrides, o = {}) {
   const checker = o.checker ?? scriptedChecker();
   const notifier = o.notifier ?? null;
   const links = SubscriberLinks.from(config, store);
-  const alerts = new AlertService({ config, store, notifier, now: o.now });
+  const outbox = new AlertOutbox({ store, notifier, webhooks: o.webhooks ?? new MonitorAlerts({ webhook: config.alertWebhook, now: o.now }), config, now: o.now });
+  const alerts = new AlertService({ config, store, outbox, now: o.now });
   const mailer = new SubscriberMailer({ store, notifier, links, config, now: o.now });
-  const monitorAlerts = o.monitorAlerts ?? new MonitorAlerts({ notifier, webhook: config.alertWebhook, now: o.now });
-  const service = new StatusService({ config, store, checker, notifier, publisher: o.publisher, alerts, monitorAlerts, mailer, links, now: o.now });
-  return { config, db, store, service, alerts, checker, mailer, links };
+  const service = new StatusService({ config, store, checker, notifier, publisher: o.publisher, alerts, outbox, mailer, links, now: o.now });
+  return { config, db, store, service, alerts, checker, mailer, outbox, links };
 }
 
 /** @param {Record<string, string>} [overrides] @param {object} [deps] @param {{ now?: () => number, checker?: any, notifier?: any, publisher?: any }} [o] */
