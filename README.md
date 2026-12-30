@@ -93,7 +93,7 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `PORT`, `HOST` | `3018`, `0.0.0.0` | Listen address |
 | `STATUS_API_KEYS` | required | `id:secret[:role]`; the platform roles `read`, `write`, `readwrite` (default), `admin`: `write` creates and changes monitors, checks now, posts updates, plans maintenance and acknowledges alerts; `admin` alone deletes and handles subscribers. A key without the role gets `403 FORBIDDEN` before the body is validated |
 | `MONITOR_SEEDS`, `SEED_INTERVAL_SEC` | empty, `60` | `id=baseUrl,…` → `<id>-health` and `<id>-ready` monitors |
-| `TARGET_ALLOW_HTTP`, `TARGET_ALLOW_PRIVATE`, `TARGET_ALLOWED_HOSTS` | `false`, `false`, empty | SSRF guard for API monitors |
+| `TARGET_ALLOW_HTTP`, `TARGET_ALLOW_PRIVATE`, `TARGET_ALLOWED_HOSTS` | `false`, `false`, empty | SSRF guard for API monitors; link-local and cloud metadata addresses are refused in every case |
 | `MAX_MONITORS`, `MAX_CONCURRENT`, `TICK_MS` | `500`, `8`, `1000` | |
 | `CHECK_RETENTION_DAYS`, `INCIDENT_RETENTION_DAYS` | `14`, `365` | |
 | `STATUS_PAGE_TITLE`, `STATUS_PAGE_CACHE_SEC` | `Service status`, `15` | Public page |
@@ -105,11 +105,12 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `ALERT_HOOK_SECRET`, `ALERT_DEDUPE_MIN` | empty, `15` | Signing secret (>= 32 chars) of the webhook-out subscription that delivers `ops.*` events; empty disables the hook. Repeats of an unacknowledged alert are counted, never mailed again; after an acknowledgement a new alert is mailed unless the previous one was raised less than `ALERT_DEDUPE_MIN` minutes ago. The hook answers at most 300 requests a minute per address |
 | `TLS_WARN_DAYS` | `14` | A `tls` monitor without its own `warnDays` is `degraded` (and raises `tls_expiring` once per certificate) when the certificate expires within this many days (1-365) |
 | `ALERT_WEBHOOK_SECRET`, `ALERT_WEBHOOK_ALLOWED_HOSTS` | empty, empty | Per-monitor alert webhooks: signing secret (>= 32 chars) and the receiver hosts a monitor may name (exact host or parent domain; required with the secret). Empty secret = monitors cannot set `webhookUrl` |
-| `ALERT_WEBHOOK_ALLOW_PRIVATE`, `ALERT_WEBHOOK_TIMEOUT_MS` | `false`, `5000` | Receivers on private or loopback addresses; timeout per delivery, address lookup included (500-30 000) |
+| `ALERT_WEBHOOK_ALLOW_PRIVATE`, `ALERT_WEBHOOK_TIMEOUT_MS` | `false`, `5000` | Receivers on private or loopback addresses (never link-local or cloud metadata ones); timeout per delivery, address lookup included (500-30 000) |
 | `DIGEST_HOUR_UTC` | `8` | Hour (0-23, UTC) the daily digests go out, and the weekly ones on Mondays |
 | `SUBSCRIBER_LINK_SECRET` | empty | HMAC key (>= 32 chars) of the links in subscriber mails. Empty: a random key kept in the database (a copy of the database can then mint links; set this to keep the key out of it). Changing it invalidates mailed links |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/status.db`, –, `16384`, `600` | |
-| `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
+| `TRUST_PROXY_HOPS` | `0` | Reverse proxies in front of this service that append to `X-Forwarded-For`; behind atc-gateway `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup |
+| `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
 | `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted). The force-exit budget is 60 000 (longest monitor timeout) + max(`NOTIFY_TIMEOUT_MS`, `ALERT_WEBHOOK_TIMEOUT_MS`) + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (85 000 ms by default); PM2 `kill_timeout` (90 000) must exceed it, see [docs/READINESS.md](docs/READINESS.md) |
