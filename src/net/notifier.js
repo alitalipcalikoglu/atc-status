@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * Incident e-mails through atc-notify's `generic` template. Idempotent per incident and event, so
  * a repeated send never mails twice.
@@ -23,7 +24,7 @@ export class Notifier {
     const downFor = incident.closed_at ? Notifier.duration(incident.closed_at - incident.opened_at) : null;
     const res = await this.fetch(`${this.target.url}/v1/messages`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${incident.id}:${event}` },
+      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${incident.id}:${event}:${Notifier.#set(to)}` },
       redirect: 'error',
       signal: AbortSignal.timeout(this.target.timeoutMs),
       body: JSON.stringify({
@@ -49,7 +50,7 @@ export class Notifier {
     const res = await this.fetch(`${this.target.url}/v1/messages`, {
       method: 'POST',
       // A certificate warning can come again while its alert is open: that is another mail.
-      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${alert.id}${alert.count > 1 ? `:${alert.count}` : ''}` },
+      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${alert.id}${alert.count > 1 ? `:${alert.count}` : ''}:${Notifier.#set(to)}` },
       redirect: 'error',
       signal: AbortSignal.timeout(this.target.timeoutMs),
       body: JSON.stringify({
@@ -137,6 +138,9 @@ export class Notifier {
     });
     if (!res.ok) throw await Notifier.#failure(res);
   }
+
+  /** Names a set of recipients in an Idempotency-Key: after a route change a repeat is another message. @param {readonly string[]} to */
+  static #set(to) { return createHash('sha256').update([...to].sort().join('\n')).digest('hex').slice(0, 8); }
 
   /** What went wrong, with the `status` and the error `code` of the answer. @param {Response} res */
   static async #failure(res) {

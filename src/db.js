@@ -219,18 +219,23 @@ export class Database extends CoreDatabase {
     `,
     `
     -- Operator alerts (e-mails and monitor webhooks) waiting to be sent: written with the incident or
-    -- alert they belong to (subject), leased like the subscriber mails, gone once delivered or given up.
+    -- alert they belong to (subject; source = the monitor or the kind of alert), leased like the subscriber mails, gone once delivered or given up.
     CREATE TABLE alert_deliveries (
       seq         INTEGER PRIMARY KEY AUTOINCREMENT,
       channel     TEXT NOT NULL CHECK (channel IN ('email', 'webhook')),
       subject     TEXT NOT NULL,
       event       TEXT NOT NULL CHECK (event IN ('opened', 'closed', 'tls_expiring', 'alert')),
       payload     TEXT NOT NULL,
+      source      TEXT NOT NULL,
       idem_key    TEXT NOT NULL UNIQUE,
       attempts    INTEGER NOT NULL DEFAULT 0,
+      refused_at  INTEGER,
       next_at     INTEGER NOT NULL,
       created_at  INTEGER NOT NULL
     );
+    CREATE INDEX alert_deliveries_source ON alert_deliveries (channel, source, seq);
+    -- Who took the "down" alert of an incident, as digests: only they hear that it is over.
+    ALTER TABLE incidents ADD COLUMN told TEXT;
     CREATE INDEX alert_deliveries_due ON alert_deliveries (next_at);
     CREATE INDEX alert_deliveries_subject ON alert_deliveries (subject, channel, seq);
 

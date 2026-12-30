@@ -128,6 +128,7 @@
  * @property {number} opened_at
  * @property {number|null} closed_at
  * @property {string} cause
+ * @property {string|null} [told]    JSON `{ email?: string[], webhook?: string[] }`: digests of who took the opening alert.
  * @property {string|null} last_error
  * @property {number} failures
  * @property {string|null} notify_error
@@ -233,9 +234,11 @@ export {};
  * @property {'email'|'webhook'} channel
  * @property {string} subject   The incident or alert it is about.
  * @property {'opened'|'closed'|'tls_expiring'|'alert'} event
- * @property {string} payload   JSON.
+ * @property {string} payload   JSON; no recipient and no URL, the route is looked up when it is sent.
+ * @property {string} source    `monitor:<id>` or `alert:<type>`: what the queue bound counts by.
  * @property {string} idem_key
  * @property {number} attempts
+ * @property {number|null} refused_at  Since when the receiver answers 4xx.
  * @property {number} next_at
  * @property {number} created_at
  */

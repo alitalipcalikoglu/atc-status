@@ -74,15 +74,21 @@ export class StatusStore {
       mailDone: raw.prepare('DELETE FROM subscriber_mails WHERE seq = ?'),
       mailRetry: raw.prepare('UPDATE subscriber_mails SET next_at = ? WHERE seq = ?'),
       mailPending: raw.prepare('SELECT COUNT(*) AS n FROM subscriber_mails'),
-      deliveryAdd: raw.prepare('INSERT OR IGNORE INTO alert_deliveries (channel, subject, event, payload, idem_key, next_at, created_at) VALUES (:channel, :subject, :event, :payload, :key, :at, :at)'),
+      deliveryAdd: raw.prepare('INSERT OR IGNORE INTO alert_deliveries (channel, subject, event, payload, source, idem_key, next_at, created_at) VALUES (:channel, :subject, :event, :payload, :source, :key, :at, :at)'),
       // An alert waits for the earlier ones of its subject on the same channel: "recovered" never overtakes "down".
       deliveryClaim: raw.prepare(`UPDATE alert_deliveries SET next_at = ?, attempts = attempts + 1 WHERE seq = (
-        SELECT d.seq FROM alert_deliveries d WHERE d.next_at <= ? AND NOT EXISTS (SELECT 1 FROM alert_deliveries e WHERE e.subject = d.subject AND e.channel = d.channel AND e.seq < d.seq)
-        ORDER BY d.next_at, d.seq LIMIT 1) RETURNING *`),
+        SELECT d.seq FROM alert_deliveries d WHERE d.next_at <= ? AND (d.channel = 'email' OR ?) AND NOT EXISTS (SELECT 1 FROM alert_deliveries e WHERE e.subject = d.subject AND e.channel = d.channel AND e.seq < d.seq)
+        ORDER BY d.channel = 'webhook', d.next_at, d.seq LIMIT 1) RETURNING *`),
       deliverySupersede: raw.prepare('DELETE FROM alert_deliveries WHERE subject = ? AND channel = ? AND event = ? AND seq NOT IN (SELECT value FROM json_each(?))'),
       deliveryDone: raw.prepare('DELETE FROM alert_deliveries WHERE seq = ?'),
-      deliveryRetry: raw.prepare('UPDATE alert_deliveries SET next_at = ? WHERE seq = ?'),
-      deliveryPending: raw.prepare('SELECT COUNT(*) AS n FROM alert_deliveries'),
+      deliveryRetry: raw.prepare('UPDATE alert_deliveries SET next_at = ?, refused_at = ? WHERE seq = ?'),
+      deliveryPending: raw.prepare('SELECT COUNT(*) AS n FROM alert_deliveries WHERE channel = ?'),
+      deliverySourcePending: raw.prepare('SELECT COUNT(*) AS n FROM alert_deliveries WHERE channel = ? AND source = ?'),
+      deliveryNoisiest: raw.prepare('SELECT source FROM alert_deliveries WHERE channel = ? GROUP BY source ORDER BY COUNT(*) DESC, MIN(seq) LIMIT 1'),
+      deliveryDropOldest: raw.prepare('DELETE FROM alert_deliveries WHERE seq = (SELECT seq FROM alert_deliveries WHERE channel = ? AND source = ? AND seq NOT IN (SELECT value FROM json_each(?)) ORDER BY seq LIMIT 1) RETURNING *'),
+      deliveryHas: raw.prepare('SELECT 1 FROM alert_deliveries WHERE subject = ? AND channel = ? AND event = ?'),
+      deliveryDropSource: raw.prepare('DELETE FROM alert_deliveries WHERE source = ?'),
+      told: raw.prepare('UPDATE incidents SET told = ? WHERE id = ?'),
       deliveryPrune: raw.prepare('DELETE FROM alert_deliveries WHERE created_at < ?'),
       setting: raw.prepare('SELECT value FROM settings WHERE name = ?'),
       settingInit: raw.prepare('INSERT OR IGNORE INTO settings (name, value) VALUES (?, ?)'),
@@ -112,7 +118,12 @@ export class StatusStore {
   /** The certificate a `tls_expiring` alert was raised for. @param {string} id @param {string} fingerprint */
   tlsAlerted(id, fingerprint) { this.stmt.tlsAlerted.run(fingerprint, id); }
   /** @param {string} id */
-  delete(id) { this.stmt.delete.run(id); }
+  delete(id) {
+    this.transaction(() => {
+      this.stmt.deliveryDropSource.run(`monitor:${id}`);
+      this.stmt.delete.run(id);
+    });
+  }
   /** @param {string} id @param {number} at */
   ping(id, at) { this.stmt.ping.run(at, id); }
 
@@ -307,17 +318,26 @@ export class StatusStore {
   mailRetry(seq, at) { this.stmt.mailRetry.run(at, seq); }
   mailPending() { return Number(this.stmt.mailPending.get()?.n ?? 0); }
 
-  /** Queue an operator alert unless the same one is queued. @param {{ channel: 'email'|'webhook', subject: string, event: string, payload: string, key: string, at: number }} d */
+  /** Queue an operator alert unless the same one is queued. @param {{ channel: 'email'|'webhook', subject: string, event: string, payload: string, source: string, key: string, at: number }} d */
   deliveryAdd(d) { return Number(this.stmt.deliveryAdd.run(d).changes) === 1; }
-  /** Lease the next due operator alert until `leaseUntil`. @param {number} now @param {number} leaseUntil @returns {import('../types.js').AlertDeliveryRow|undefined} */
-  deliveryClaim(now, leaseUntil) { return /** @type {any} */ (this.stmt.deliveryClaim.get(leaseUntil, now)); }
+  /** Lease the next due operator alert until `leaseUntil`, e-mails first. @param {number} now @param {number} leaseUntil @param {boolean} webhooks @returns {import('../types.js').AlertDeliveryRow|undefined} */
+  deliveryClaim(now, leaseUntil, webhooks) { return /** @type {any} */ (this.stmt.deliveryClaim.get(leaseUntil, now, webhooks ? 1 : 0)); }
   /** Drop a waiting alert a later one makes pointless, unless it is being sent. @param {string} subject @param {string} channel @param {string} event @param {number[]} sending */
   deliverySupersede(subject, channel, event, sending) { this.stmt.deliverySupersede.run(subject, channel, event, JSON.stringify(sending)); }
   /** @param {number} seq */
   deliveryDone(seq) { this.stmt.deliveryDone.run(seq); }
-  /** @param {number} seq @param {number} at */
-  deliveryRetry(seq, at) { this.stmt.deliveryRetry.run(at, seq); }
-  deliveryPending() { return Number(this.stmt.deliveryPending.get()?.n ?? 0); }
+  /** @param {number} seq @param {number} at @param {number|null} refusedAt */
+  deliveryRetry(seq, at, refusedAt) { this.stmt.deliveryRetry.run(at, refusedAt, seq); }
+  /** @param {'email'|'webhook'} channel @param {string} [source] */
+  deliveryPending(channel, source) { return Number((source === undefined ? this.stmt.deliveryPending.get(channel) : this.stmt.deliverySourcePending.get(channel, source))?.n ?? 0); }
+  /** The source with the most waiting alerts. @param {'email'|'webhook'} channel */
+  deliveryNoisiest(channel) { return /** @type {{ source: string }|undefined} */ (this.stmt.deliveryNoisiest.get(channel))?.source; }
+  /** Drop and return the oldest waiting alert of a source that is not being sent. @param {'email'|'webhook'} channel @param {string} source @param {number[]} sending @returns {import('../types.js').AlertDeliveryRow|undefined} */
+  deliveryDropOldest(channel, source, sending) { return /** @type {any} */ (this.stmt.deliveryDropOldest.get(channel, source, JSON.stringify(sending))); }
+  /** @param {string} subject @param {string} channel @param {string} event */
+  deliveryHas(subject, channel, event) { return this.stmt.deliveryHas.get(subject, channel, event) !== undefined; }
+  /** @param {string} id @param {{ email?: string[], webhook?: string[] }} told */
+  incidentTold(id, told) { this.stmt.told.run(JSON.stringify(told), id); }
   /** @param {number} cutoff */
   deliveryPrune(cutoff) { return Number(this.stmt.deliveryPrune.run(cutoff).changes); }
 

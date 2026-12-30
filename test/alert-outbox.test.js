@@ -15,17 +15,19 @@ const OK = { ok: true, status: 200, latencyMs: 4, error: null };
 
 /** atc-notify as a fetch: `state.answer` decides, `state.keys` is what it accepted, once per key. */
 function notify() {
-  /** @type {{ answer: () => Response, tries: number, accepted: string[] }} */
-  const state = { answer: () => new Response('{}', { status: 202 }), tries: 0, accepted: [] };
+  /** @type {{ answer: () => Response, tries: number, accepted: string[], to: string[][] }} */
+  const state = { answer: () => new Response('{}', { status: 202 }), tries: 0, accepted: [], to: [] };
   const fetch = /** @type {any} */ (async (/** @type {string} */ _url, /** @type {any} */ init) => {
     state.tries++;
     const res = state.answer();
-    if (res.ok) state.accepted.push(init.headers['idempotency-key']);
+    if (res.ok) { state.accepted.push(init.headers['idempotency-key']); state.to.push(JSON.parse(init.body).to); }
     return res;
   });
   return { state, notifier: new Notifier({ url: 'http://notify.test', apiKey: 'k', timeoutMs: 1000, to: ['ops@example.com'], appName: 'T' }, fetch) };
 }
 const down = () => new Response(JSON.stringify({ error: { code: 'NOT_READY', message: 'starting' } }), { status: 503 });
+const ok = () => new Response('{}', { status: 202 });
+const HOOK = { ALERT_WEBHOOK_SECRET: 'w'.repeat(32), ALERT_WEBHOOK_ALLOWED_HOSTS: 'hooks.example.com' };
 
 test('operator mail survives an outage of atc-notify and a restart, and is sent once per incident event', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'atc-status-outbox-'));
@@ -40,7 +42,7 @@ test('operator mail survives an outage of atc-notify and a restart, and is sent 
     await a.service.checkNow('api');
     await a.outbox.idle();
     const [open] = a.store.openAll();
-    assert.deepEqual([n.state.tries, a.store.deliveryPending()], [1, 1]);
+    assert.deepEqual([n.state.tries, a.store.deliveryPending('email')], [1, 1]);
     assert.equal(a.store.incident(open.id)?.notify_error, 'opened: email: atc-notify: starting');
     a.db.close();
 
@@ -58,8 +60,8 @@ test('operator mail survives an outage of atc-notify and a restart, and is sent 
     clock.advance(900_000);
     b.outbox.kick();
     await b.outbox.idle();
-    assert.deepEqual(n.state.accepted, [`atc-status:${open.id}:opened`]);
-    assert.deepEqual([b.store.deliveryPending(), b.store.incident(open.id)?.notify_error], [0, null]);
+    assert.deepEqual(n.state.accepted.map((k) => k.slice(0, -9)), [`atc-status:${open.id}:opened`]);
+    assert.deepEqual([b.store.deliveryPending('email'), b.store.incident(open.id)?.notify_error], [0, null]);
     b.db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -74,12 +76,12 @@ test('an incident that ends while its mail waits sends the recovery alone; order
   t.service.put('api', { url: URL_, failThreshold: 1 }, 'x');
   t.checker.results.set(URL_, [FAIL, OK, FAIL, OK]);
   for (let i = 0; i < 4; i++) { await t.service.checkNow('api'); await t.outbox.idle(); clock.advance(1_000); }
-  assert.equal(t.store.deliveryPending(), 2, 'one per incident, not two');
+  assert.equal(t.store.deliveryPending('email'), 2, 'one per incident, not two');
   n.state.answer = () => new Response('{}', { status: 202 });
   clock.advance(60_000);
   t.outbox.kick();
   await t.outbox.idle();
-  assert.deepEqual(n.state.accepted.map((k) => k.split(':').pop()), ['closed', 'closed']);
+  assert.deepEqual(n.state.accepted.map((k) => k.split(':')[2]), ['closed', 'closed']);
 });
 
 test('what a repeat cannot change is given up at once; the rest after MAX_AGE_MS; the queue is bounded', async () => {
@@ -89,19 +91,135 @@ test('what a repeat cannot change is given up at once; the rest after MAX_AGE_MS
   const t = testService(undefined, { now: clock.now, notifier: n.notifier });
   const first = t.alerts.raise({ type: 'ops.x', data: { source: 'a' }, source: 's' });
   await t.outbox.idle();
-  assert.deepEqual([t.store.deliveryPending(), t.store.alert(first.id)?.notify_error], [0, 'email: atc-notify: bad recipient (given up after 1 attempts)']);
+  assert.deepEqual([t.store.deliveryPending('email'), t.store.alert(first.id)?.notify_error], [0, 'email: atc-notify: bad recipient (given up after 1 attempts)']);
   n.state.answer = down;
   t.alerts.raise({ type: 'ops.x', data: { source: 'b' }, source: 's' });
   await t.outbox.idle();
   clock.advance(AlertOutbox.MAX_AGE_MS);
   t.outbox.kick();
   await t.outbox.idle();
-  assert.deepEqual([t.store.deliveryPending(), t.outbox.stats.failed], [0, 2]);
+  assert.deepEqual([t.store.deliveryPending('email'), t.outbox.stats.failed], [0, 2]);
+});
 
+test('bounds: a noisy monitor drops its own oldest alerts, waiting webhooks never cost a mail, a full channel makes room at the noisiest source', () => {
+  const n = notify();
+  const t = testService({ ...HOOK, MAX_MONITORS: '500' }, { notifier: n.notifier });
   t.outbox.stop();
-  for (let i = 0; i < AlertOutbox.MAX_PENDING + 1; i++) t.alerts.raise({ type: 'ops.x', data: { source: `m${i}` }, source: 's' });
-  assert.deepEqual([t.store.deliveryPending(), t.outbox.stats.dropped], [AlertOutbox.MAX_PENDING, 1]);
-  assert.match(t.outbox.metricLines().join('\n'), /status_alert_delivery_pending 1000\n[\s\S]*result="dropped"} 1/);
+  /** @type {any[]} */ const logged = [];
+  t.outbox.logger = /** @type {any} */ ({ error: (/** @type {any} */ o) => logged.push(o) });
+  t.service.put('noisy', { url: URL_, failThreshold: 1, alerts: { emails: [], webhookUrl: 'https://hooks.example.com/a', severity: 'all' } }, 'x');
+  t.service.put('calm', { url: URL_, failThreshold: 1 }, 'x');
+  const incident = (/** @type {string} */ monitor, /** @type {number} */ i) => {
+    const id = `inc_${monitor}${i}`;
+    t.store.openIncident(id, monitor, i, 'down', 1);
+    t.store.closeIncident(id, i + 1);
+    const m = t.service.get(monitor);
+    const row = /** @type {any} */ (t.store.incident(id));
+    t.outbox.queueIncident('opened', row, m);
+    t.outbox.queueIncident('closed', row, m);
+  };
+  incident('calm', 0);
+  for (let i = 0; i <= AlertOutbox.MAX_PER_SOURCE; i++) incident('noisy', i);
+  const P = AlertOutbox.MAX_PER_SOURCE;
+  assert.deepEqual([t.store.deliveryPending('email'), t.store.deliveryPending('webhook'), t.store.deliveryPending('email', 'monitor:calm')], [P + 1, P, 1]);
+  assert.equal(t.outbox.stats.dropped, 2);
+  assert.deepEqual(logged[0], { source: 'monitor:noisy', channel: 'email', subject: 'inc_noisy0', event: 'closed' });
+  assert.match(String(t.store.incident('inc_noisy0')?.notify_error), /not sent, too many newer/);
+  // Fill the mail channel with one alert each of many kinds; the noisy monitor pays, the newcomer stays.
+  for (let i = P + 1; i < AlertOutbox.MAX_PENDING; i++) t.alerts.raise({ type: `ops.k${i}`, data: {}, source: 's' });
+  assert.equal(t.store.deliveryPending('email'), AlertOutbox.MAX_PENDING);
+  t.alerts.raise({ type: 'ops.newest', data: {}, source: 's' });
+  assert.deepEqual([t.store.deliveryPending('email'), t.store.deliveryPending('email', 'monitor:noisy'), t.store.deliveryPending('email', 'alert:ops.newest'), t.store.deliveryPending('email', 'monitor:calm')], [AlertOutbox.MAX_PENDING, P - 1, 1, 1]);
+  assert.match(t.outbox.metricLines().join('\n'), /pending{channel="email"} 1000\n[\s\S]*result="dropped"} 3/);
+});
+
+test('webhook receivers that hang leave a worker for mail', async () => {
+  const n = notify();
+  /** @type {(() => void)[]} */ const hanging = [];
+  const webhooks = /** @type {any} */ ({ webhook: {}, problem: () => null, body: () => '{}', post: () => new Promise((res) => { hanging.push(() => res(undefined)); }) });
+  const t = testService(undefined, { notifier: n.notifier, webhooks });
+  for (let i = 0; i < 6; i++) t.service.put(`m${i}`, { url: URL_, failThreshold: 1, alerts: { emails: [], webhookUrl: `https://hooks.example.com/${i}`, severity: 'all' } }, 'x');
+  t.checker.results.set(URL_, [FAIL]);
+  for (let i = 0; i < 6; i++) await t.service.checkNow(`m${i}`);
+  await new Promise((r) => { setImmediate(r); });
+  assert.deepEqual([hanging.length, n.state.accepted.length], [DeliveryQueue.CONCURRENCY - 1, 6]);
+  t.outbox.stop();
+  for (const f of hanging) f();
+  await t.outbox.idle();
+});
+
+test('a webhook receiver that keeps answering 4xx is given up after an hour of it, 5xx and 429 do not count', async () => {
+  const clock = manualClock();
+  let status = 503;
+  const webhooks = /** @type {any} */ ({ webhook: {}, problem: () => null, body: () => '{}', post: async () => { throw Object.assign(new Error(`receiver responded ${status}`), { status }); } });
+  const t = testService(undefined, { now: clock.now, webhooks });
+  t.service.put('api', { url: URL_, failThreshold: 1, alerts: { emails: [], webhookUrl: 'https://hooks.example.com/a', severity: 'all' } }, 'x');
+  t.checker.results.set(URL_, [FAIL]);
+  await t.service.checkNow('api');
+  const run = async (/** @type {number} */ s, /** @type {number} */ minutes) => {
+    status = s;
+    for (let i = 0; i < minutes; i += 15) { clock.advance(15 * 60_000); t.outbox.kick(); await t.outbox.idle(); }
+    return t.store.deliveryPending('webhook');
+  };
+  await t.outbox.idle();
+  assert.equal(await run(503, 240), 1);
+  assert.equal(await run(404, 60), 1, '45 minutes of 404');
+  assert.equal(await run(429, 60), 1, 'the hour starts over');
+  assert.equal(await run(404, 60), 1);
+  assert.equal(await run(404, 15), 0);
+  assert.equal(t.outbox.stats.failed, 1);
+});
+
+test('routing is looked up when an alert is sent: a removed recipient, a changed webhook and a deleted monitor get nothing', async () => {
+  const clock = manualClock();
+  const n = notify();
+  /** @type {string[]} */ const posted = [];
+  let up = false;
+  const webhooks = /** @type {any} */ ({ webhook: {}, problem: () => null, body: (/** @type {string} */ ev) => ev, post: async (/** @type {string} */ url, /** @type {string} */ body) => { if (!up) throw new Error('down'); posted.push(`${body} ${url}`); } });
+  const t = testService(undefined, { now: clock.now, notifier: n.notifier, webhooks });
+  const route = (/** @type {string[]} */ emails, /** @type {string|null} */ hook) => ({ alerts: { emails, webhookUrl: hook, severity: /** @type {const} */ ('all') } });
+  const again = async () => { clock.advance(900_000); t.outbox.kick(); await t.outbox.idle(); };
+  n.state.answer = down;
+  t.checker.results.set(URL_, [FAIL]);
+  t.service.put('api', { url: URL_, failThreshold: 1, ...route(['a@example.com', 'b@example.com'], 'https://hooks.example.com/old') }, 'x');
+  t.service.put('gone', { url: URL_, failThreshold: 1 }, 'x');
+  await t.service.checkNow('api');
+  await t.service.checkNow('gone');
+  await t.outbox.idle();
+  t.service.put('api', route(['b@example.com', 'c@example.com'], 'https://hooks.example.com/new'), 'x');
+  t.service.delete('gone');
+  assert.equal(t.store.deliveryPending('email'), 1, 'the deleted monitor takes its alerts along');
+  up = true;
+  n.state.answer = ok;
+  await again();
+  assert.deepEqual([n.state.to, posted], [[['b@example.com', 'c@example.com']], ['opened https://hooks.example.com/new']]);
+
+  // c took the "down" mail and left, d came later: the recovery is for b alone, the new webhook never heard of it.
+  t.service.put('api', route(['b@example.com', 'd@example.com'], 'https://hooks.example.com/newer'), 'x');
+  t.checker.results.set(URL_, [OK]);
+  await t.service.checkNow('api');
+  await t.outbox.idle();
+  assert.deepEqual([n.state.to[1], posted.length, t.store.deliveryPending('email'), t.store.deliveryPending('webhook'), t.outbox.stats.obsolete], [['b@example.com'], 1, 0, 0, 1]);
+  const told = String(t.store.openAll().length ? '' : t.db.raw.prepare('SELECT told FROM incidents').get()?.told);
+  assert.doesNotMatch(told, /example/);
+});
+
+test('an outage nobody was told of is reported by its recovery, to whoever is on the route by then', async () => {
+  const clock = manualClock();
+  const n = notify();
+  n.state.answer = down;
+  const t = testService(undefined, { now: clock.now, notifier: n.notifier });
+  t.service.put('api', { url: URL_, failThreshold: 1, alerts: { emails: ['a@example.com'], webhookUrl: null, severity: 'all' } }, 'x');
+  t.checker.results.set(URL_, [FAIL, OK]);
+  await t.service.checkNow('api');
+  await t.service.checkNow('api');
+  await t.outbox.idle();
+  t.service.put('api', { alerts: { emails: ['z@example.com'], webhookUrl: null, severity: 'all' } }, 'x');
+  n.state.answer = ok;
+  clock.advance(60_000);
+  t.outbox.kick();
+  await t.outbox.idle();
+  assert.deepEqual([n.state.to, n.state.accepted.map((k) => k.split(':')[2])], [[['z@example.com']], ['closed']]);
 });
 
 test('an earlier attempt that was accepted after all counts as sent', async () => {
@@ -110,7 +228,7 @@ test('an earlier attempt that was accepted after all counts as sent', async () =
   const t = testService(undefined, { notifier: n.notifier });
   const a = t.alerts.raise({ type: 'ops.x', data: {}, source: 's' });
   await t.outbox.idle();
-  assert.deepEqual([t.store.deliveryPending(), t.store.alert(a.id)?.notify_error, t.outbox.stats.sent], [0, null, 1]);
+  assert.deepEqual([t.store.deliveryPending('email'), t.store.alert(a.id)?.notify_error, t.outbox.stats.sent], [0, null, 1]);
 });
 
 test('the check, its incident and its mail are one transaction: a crash in between leaves none of them', async () => {

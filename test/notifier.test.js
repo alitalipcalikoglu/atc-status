@@ -11,8 +11,8 @@ test('notifier: generic e-mail per incident event with an idempotency key; error
   await n.incident('opened', { ...incident, closed_at: null }, monitor);
   await n.incident('closed', incident, monitor);
   assert.deepEqual(calls.map((c) => [c.url, c.init.headers.authorization, c.body.channel, c.body.template, c.body.to, c.init.headers['idempotency-key'], c.body.data.subject]), [
-    ['http://notify.test/v1/messages', `Bearer ${'n'.repeat(40)}`, 'email', 'generic', ['ops@example.com'], 'atc-status:inc_x:opened', 'DOWN: Shop'],
-    ['http://notify.test/v1/messages', `Bearer ${'n'.repeat(40)}`, 'email', 'generic', ['ops@example.com'], 'atc-status:inc_x:closed', 'RECOVERED: Shop'],
+    ['http://notify.test/v1/messages', `Bearer ${'n'.repeat(40)}`, 'email', 'generic', ['ops@example.com'], 'atc-status:inc_x:opened:af3c8254', 'DOWN: Shop'],
+    ['http://notify.test/v1/messages', `Bearer ${'n'.repeat(40)}`, 'email', 'generic', ['ops@example.com'], 'atc-status:inc_x:closed:af3c8254', 'RECOVERED: Shop'],
   ]);
   assert.match(calls[1].body.data.paragraphs[0], /after 2m 5s/);
   const failing = new Notifier(target, /** @type {any} */ (async () => new Response(JSON.stringify({ error: { message: 'template not found' } }), { status: 422 })));

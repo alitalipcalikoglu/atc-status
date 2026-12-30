@@ -30,7 +30,7 @@ st -X PUT $STATUS/v1/monitors/shop-api -d '{
 
 ## The webhook
 
-Needs `ALERT_WEBHOOK_SECRET` (>= 32 chars) and `ALERT_WEBHOOK_ALLOWED_HOSTS=hooks.example.com`. A URL on another host, a non-https URL (unless `ALLOW_INSECURE_URLS=true`) or any URL while the secret is unset is `400 TARGET_NOT_ALLOWED`. The resolved address must be public unless `ALERT_WEBHOOK_ALLOW_PRIVATE=true`; it is pinned, redirects are not followed, `ALERT_WEBHOOK_TIMEOUT_MS` (5 s) bounds an attempt. A failed delivery is retried after 30 s, 1 and 5 minutes, then every 15 minutes for up to three days with the same body and `Idempotency-Key` (the signature is made anew); `400`, `410`, `413` and `422` end it. The alerts of one incident arrive in order.
+Needs `ALERT_WEBHOOK_SECRET` (>= 32 chars) and `ALERT_WEBHOOK_ALLOWED_HOSTS=hooks.example.com`. A URL on another host, a non-https URL (unless `ALLOW_INSECURE_URLS=true`) or any URL while the secret is unset is `400 TARGET_NOT_ALLOWED`. The resolved address must be public unless `ALERT_WEBHOOK_ALLOW_PRIVATE=true`; it is pinned, redirects are not followed, `ALERT_WEBHOOK_TIMEOUT_MS` (5 s) bounds an attempt. A failed delivery is retried after 30 s, 1 and 5 minutes, then every 15 minutes for up to three days with the same body and `Idempotency-Key` (the signature is made anew); `400`, `410`, `413` and `422` end it, and so does any other 4xx (or a redirect) that the receiver keeps answering for an hour; `408`, `425` and `429` count as "later". The URL is the one set when the attempt is made; a URL set during an incident gets no `incident.closed` for it, unless `incident.opened` never went out. The alerts of one incident arrive in order.
 
 ```http
 POST /status?team=shop HTTP/1.1

@@ -22,7 +22,7 @@ key when `SUBSCRIBER_LINK_SECRET` is not set). Migrations: 5 so far (v1 all tabl
 notification columns, v3 recurring maintenance, TLS warning and alert routing columns, post-mortems,
 subscriber preferences and the mail queue; right after it the stored plaintext unsubscribe tokens are
 replaced by their SHA-256 in place, with `secure_delete`; v4 HMAC links only; v5 the operator alert queue
-`alert_deliveries`, `failThreshold` 1 for heartbeats that had the old default 2, a covering index for uptime), by `user_version`, snapshot before upgrading, no
+`alert_deliveries` and `incidents.told`, `failThreshold` 1 for heartbeats that had the old default 2, a covering index for uptime), by `user_version`, snapshot before upgrading, no
 down migrations.
 
 ## Health / readiness
@@ -55,7 +55,11 @@ webhooks `ALERT_WEBHOOK_TIMEOUT_MS` 5 s.
 ## Retry policy
 None inside a check: a failed check counts, the next one runs at the next interval. Operator
 alerts (e-mail and webhook) wait in `alert_deliveries` and are retried after 30 s, 1 and 5 minutes, then
-every 15 minutes for up to 72 h; 400, 410, 413 and 422 end them at once. `notifyError` holds the latest
+every 15 minutes for up to 72 h; 400, 410, 413 and 422 end them at once, and a webhook receiver that answers any
+other 3xx or 4xx (408, 425 and 429 aside) for an hour is given up. Recipients and URL come from the routing at send time;
+a recovery goes to those who took the "down" alert (`incidents.told`, digests). Bounds per channel: 50 rows per
+monitor or kind of platform alert, 1000 in all; the oldest row of the noisiest source makes room (`dropped`,
+a log line and the subject's `notifyError`). At most 3 of the 4 senders work on webhooks. `notifyError` holds the latest
 failure until a delivery succeeds. Subscriber mails are
 retried from the queue after 1, 5, 15 and 60 minutes (five attempts; a 4xx other than 429 is dropped).
 
@@ -66,7 +70,7 @@ minute, queues daily/weekly digests at `DIGEST_HOUR_UTC`).
 
 ## Idempotency
 One open incident per monitor (enforced by the database). Alerts are
-queued once per incident event and channel and carry `atc-status:<incident>:<opened|closed>` as the notify
+queued once per incident event and channel and carry `atc-status:<incident>:<opened|closed>:<digest of the recipients>` as the notify
 `Idempotency-Key` header, so a retry after a lost answer mails once. Monitor PUT is
 idempotent. Incident updates, maintenance creation and alert acks honour `Idempotency-Key` (core
 `Idempotency`, 24 h, per API key and caller): a repeat replays the first 2xx answer.
@@ -77,8 +81,8 @@ backup time closes at the next passing check.
 
 ## Metrics
 `status_monitor_up{monitor}`, `status_check_latency_ms{monitor}`, `status_incident_open{monitor}`,
-`status_subscriber_mail_pending`, `status_subscriber_mail_total{result}`, `status_alert_delivery_pending`,
-`status_alert_delivery_total{result}` (`sent`, `retried`, `failed`, `dropped`; alert on a pending count that
+`status_subscriber_mail_pending`, `status_subscriber_mail_total{result}`, `status_alert_delivery_pending{channel}`,
+`status_alert_delivery_total{result}` (`sent`, `retried`, `failed`, `dropped`, `obsolete` = nobody on the route any more; alert on a pending count that
 does not drain, through a channel other than this service), `status_process_uptime_seconds`.
 
 `audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending` and

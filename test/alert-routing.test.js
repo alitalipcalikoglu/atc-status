@@ -45,7 +45,7 @@ test('per-monitor routing: own recipients, down_only, signed v2 webhook; failure
   const r = await receiver();
   t.after(r.close);
   /** @type {string[]} */ const mails = [];
-  const notifier = { incident: async (/** @type {string} */ ev, /** @type {any} */ _i, /** @type {any} */ m, /** @type {string[]|undefined} */ to) => { mails.push(`${ev}:${m.id}:${(to ?? ['GLOBAL']).join(',')}`); }, alert: async () => {} };
+  const notifier = { target: { to: ['GLOBAL'] }, incident: async (/** @type {string} */ ev, /** @type {any} */ _i, /** @type {any} */ m, /** @type {string[]|undefined} */ to) => { mails.push(`${ev}:${m.id}:${(to ?? ['GLOBAL']).join(',')}`); }, alert: async () => {} };
   const s = testService({ NOTIFY_URL: 'http://notify.test', NOTIFY_API_KEY: 'k', ALERT_EMAILS: 'ops@example.com', ALERT_WEBHOOK_SECRET: SECRET, ALERT_WEBHOOK_ALLOWED_HOSTS: '127.0.0.1', ALERT_WEBHOOK_ALLOW_PRIVATE: 'true' }, { now: () => Date.now(), notifier });
   const url = 'https://api.example.com/health';
   assert.throws(() => s.service.put('bad', { url, alerts: { emails: ['nope'] } }, 'x'), code('INVALID_ARGUMENT'));
@@ -80,7 +80,7 @@ test('per-monitor routing: own recipients, down_only, signed v2 webhook; failure
 test('TLS expiry: a warning check makes the monitor degraded, raises one tls_expiring alert per certificate, shows on the public page', async () => {
   const clock = manualClock();
   /** @type {string[]} */ const mails = [];
-  const notifier = { incident: async () => {}, alert: async (/** @type {any} */ a, /** @type {string[]|undefined} */ to) => { mails.push(`${a.type}:${(to ?? ['GLOBAL']).join(',')}`); } };
+  const notifier = { target: { to: ['GLOBAL'] }, incident: async () => {}, alert: async (/** @type {any} */ a, /** @type {string[]|undefined} */ to) => { mails.push(`${a.type}:${(to ?? ['GLOBAL']).join(',')}`); } };
   /** @type {string[]} */ const events = [];
   const s = testService({ ALERT_DEDUPE_MIN: '15' }, { now: clock.now, notifier, publisher: { publish: (/** @type {string} */ type) => { events.push(type); return true; } } });
   const url = 'https://shop.example.com:443';
