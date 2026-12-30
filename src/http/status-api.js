@@ -38,7 +38,7 @@ export class StatusApi {
    * @param {string} deps.version
    * @param {import('../types.js').Logger} [deps.logger]
    * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
-   * @param {import('../events/event-publisher.js').EventPublisher} [deps.publisher]
+   * @param {import('@atc-web/atc-service-core/events').EventPublisher} [deps.publisher]
    * @param {import('../net/outbound-heartbeat.js').OutboundHeartbeat} [deps.heartbeat]
    * @param {import('../domain/subscriber-mailer.js').SubscriberMailer|null} [deps.mailer]
    */

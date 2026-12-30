@@ -112,12 +112,13 @@ Monitors, seeded monitors, incidents, alerts, the status page and the gateway ro
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/status.db`, –, `16384`, `600` | |
 | `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-*` headers count: addresses and CIDR ranges, comma separated, no host names. The client is the first unlisted address in `X-Forwarded-For`, from the right; any other peer's forwarding headers are ignored. Behind atc-gateway the address it connects from (`127.0.0.1,::1` on one host), never a range clients connect from. An unusable entry, or a leftover `TRUST_PROXY` or `TRUST_PROXY_HOPS`, stops the start |
 | `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
-| `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
+| `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; `https`, `http` only with `ALLOW_INSECURE_URLS=true`; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
 | `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted). The force-exit budget is 60 000 (longest monitor timeout) + max(`NOTIFY_TIMEOUT_MS`, `ALERT_WEBHOOK_TIMEOUT_MS`) + `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (85 000 ms by default); PM2 `kill_timeout` (90 000) must exceed it, see [docs/READINESS.md](docs/READINESS.md) |
 
 ## Breaking changes
 
+- 1.49: `WEBHOOK_OUT_URL` must be `https`, like the other outbound URLs; an `http` one stops the start unless `ALLOW_INSECURE_URLS=true`.
 - 1.42: every paged list (`/v1/monitors/:id/checks`, `/v1/incidents`, `/v1/alerts`, `/v1/maintenance`, `/v1/subscribers`) takes an opaque `cursor` (the `nextCursor` it issued); the readable forms (`<seq>`, `<ms>~<id>`, `<subscriber id>`) are refused with `400 INVALID_CURSOR`.
 - 1.42: `PATCH /v1/subscribers/:token/preferences` is removed; the JSON form is `POST /status/preferences/:token` with `Content-Type: application/json` (same body and answer), reachable through the gateway's public `/status` route.
 - 1.42: subscriber links mailed before 1.41 (random tokens) no longer work; schema v4 removes the stored unsubscribe hashes. Only `<subscriber id>.<HMAC>` links open.

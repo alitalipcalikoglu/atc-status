@@ -1,3 +1,5 @@
+import { ResponseBody } from '@atc-web/atc-service-core/http';
+
 /**
  * Dead man's switch for the status service itself: GET a URL every `intervalSec` (a healthchecks-style
  * ping on a host that is not this one). If this service or its host stops, the pings stop and the
@@ -27,7 +29,7 @@ export class OutboundHeartbeat {
   async ping() {
     try {
       const res = await this.fetch(this.url, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs), headers: { 'user-agent': 'atc-status/1.0' } });
-      await res.arrayBuffer().catch(() => {});
+      await ResponseBody.discard(res);
       if (!res.ok) throw new Error(`answered ${res.status}`);
       this.stats.ok += 1;
       return true;

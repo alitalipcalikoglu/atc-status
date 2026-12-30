@@ -1,4 +1,4 @@
-import { CallError, HttpCaller, NetGuard, Signer } from '@atc-web/atc-service-core/http';
+import { CallError, NetGuard, OutboundCall, Signer } from '@atc-web/atc-service-core/http';
 
 /** @typedef {import('../types.js').MonitorRow} MonitorRow */
 /** @typedef {import('../types.js').IncidentRow} IncidentRow */
@@ -20,13 +20,11 @@ export class MonitorAlerts {
   /**
    * @param {object} o
    * @param {import('../types.js').AlertWebhook|null} o.webhook
-   * @param {typeof HttpCaller.send} [o.send]
    * @param {NetGuard} [o.guard]  Tests inject one with a fake resolver.
    * @param {() => number} [o.now]
    */
-  constructor({ webhook, send = HttpCaller.send, guard, now = Date.now }) {
+  constructor({ webhook, guard, now = Date.now }) {
     this.webhook = webhook;
-    this.send = send;
     this.now = now;
     this.guard = guard ?? (webhook ? new NetGuard({ allowHttp: webhook.allowHttp, allowPrivate: webhook.allowPrivate, allowedHosts: [...webhook.allowedHosts] }) : null);
   }
@@ -65,17 +63,18 @@ export class MonitorAlerts {
   async post(url, body, key) {
     if (!this.webhook || !this.guard) throw new Error('alert webhooks are not configured');
     const hook = this.webhook;
-    // One budget for the post: the address lookup races it and its time is taken from the request.
-    const started = performance.now();
-    const vetted = await this.guard.resolve(url, { signal: AbortSignal.timeout(hook.timeoutMs) })
-      .catch((/** @type {{ code?: string }} */ err) => { throw err.code === 'TIMEOUT' ? new Error(`receiver timed out after ${hook.timeoutMs}ms resolving the address`) : err; });
-    const left = Math.floor(hook.timeoutMs - (performance.now() - started));
-    if (left <= 0) throw new Error(`receiver timed out after ${hook.timeoutMs}ms resolving the address`);
-    const signature = Signer.sign(body, Math.floor(this.now() / 1000), [hook.secret], { method: 'POST', path: `${vetted.url.pathname}${vetted.url.search}` });
     try {
-      await this.send(vetted, 'POST', { 'content-type': 'application/json', 'user-agent': 'atc-status/1.0', [MonitorAlerts.HEADER]: signature, 'idempotency-key': key, 'content-length': String(Buffer.byteLength(body)) }, body, left, 'receiver');
+      await new OutboundCall({ timeoutMs: hook.timeoutMs, label: 'receiver' }).send(this.guard, url, {
+        body,
+        headers: (target) => ({
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(body)),
+          'user-agent': 'atc-status/1.0',
+          'idempotency-key': key,
+          [MonitorAlerts.HEADER]: Signer.sign(body, Math.floor(this.now() / 1000), [hook.secret], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
+        }),
+      });
     } catch (err) {
-      if (err instanceof CallError && err.code === 'TIMEOUT') throw new Error(`receiver timed out after ${hook.timeoutMs}ms`);
       throw err instanceof CallError ? Object.assign(new Error(err.message), { status: err.httpStatus }) : err;
     }
   }

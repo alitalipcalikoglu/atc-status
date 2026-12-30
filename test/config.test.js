@@ -50,6 +50,7 @@ test('Config: WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY come together', () => {
   assert.equal(Config.fromEnv(testEnv()).webhookOut, null);
   assert.equal(Config.fromEnv(testEnv({ WEBHOOK_OUT_URL: 'http://h:3009/', WEBHOOK_OUT_API_KEY: 'k' })).webhookOut?.url, 'http://h:3009');
   assert.throws(() => Config.fromEnv(testEnv({ WEBHOOK_OUT_URL: 'http://h' })), ConfigError);
+  assert.throws(() => Config.fromEnv(testEnv({ WEBHOOK_OUT_URL: 'http://h:3009', WEBHOOK_OUT_API_KEY: 'k', ALLOW_INSECURE_URLS: '' })), /WEBHOOK_OUT_URL.*ALLOW_INSECURE_URLS/);
 });
 
 test('Config: HEARTBEAT_URL turns the dead man\'s switch on', () => {

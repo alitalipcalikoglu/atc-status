@@ -1,6 +1,6 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTarget, parseTrustedProxies } from '@atc-web/atc-service-core/config';
-import { EventPublisher } from './events/event-publisher.js';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 /** @typedef {import('./types.js').KeyRole} KeyRole */
@@ -95,7 +95,7 @@ export class Config {
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
       auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
-      webhookOut: EventPublisher.parseEnv(r, ConfigError),
+      webhookOut: WebhookOutClient.parseEnv(r),
       bodyLimit: r.integer('BODY_LIMIT', 16_384, { min: 1_024 }),
       dbPath: r.optional('DB_PATH') || './data/status.db',
       dbBackupDir: r.optional('DB_BACKUP_DIR') || undefined,

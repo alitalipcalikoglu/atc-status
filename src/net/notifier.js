@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { ResponseBody } from '@atc-web/atc-service-core/http';
+
 /**
  * Incident e-mails through atc-notify's `generic` template. Idempotent per incident and event, so
  * a repeated send never mails twice.
@@ -22,56 +24,28 @@ export class Notifier {
   async incident(event, incident, monitor, to = this.target.to) {
     const opened = event === 'opened';
     const downFor = incident.closed_at ? Notifier.duration(incident.closed_at - incident.opened_at) : null;
-    const res = await this.fetch(`${this.target.url}/v1/messages`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${incident.id}:${event}:${Notifier.#set(to)}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(this.target.timeoutMs),
-      body: JSON.stringify({
-        channel: 'email',
-        template: 'generic',
-        to,
-        data: {
-          locale: 'en',
-          appName: this.target.appName,
-          subject: opened ? `DOWN: ${monitor.name}` : `RECOVERED: ${monitor.name}`,
-          title: opened ? `${monitor.name} is down` : `${monitor.name} is back up`,
-          paragraphs: opened
-            ? [`The monitor ${monitor.id} failed ${incident.failures} checks in a row since ${new Date(incident.opened_at).toISOString()}.`, `Cause: ${incident.cause}`]
-            : [`The monitor ${monitor.id} recovered at ${new Date(/** @type {number} */ (incident.closed_at)).toISOString()} after ${downFor}.`, `Incident ${incident.id}. Last error: ${incident.last_error ?? incident.cause}`],
-        },
-      }),
+    await this.#send(to, `atc-status:${incident.id}:${event}:${Notifier.#set(to)}`, {
+      subject: opened ? `DOWN: ${monitor.name}` : `RECOVERED: ${monitor.name}`,
+      title: opened ? `${monitor.name} is down` : `${monitor.name} is back up`,
+      paragraphs: opened
+        ? [`The monitor ${monitor.id} failed ${incident.failures} checks in a row since ${new Date(incident.opened_at).toISOString()}.`, `Cause: ${incident.cause}`]
+        : [`The monitor ${monitor.id} recovered at ${new Date(/** @type {number} */ (incident.closed_at)).toISOString()} after ${downFor}.`, `Incident ${incident.id}. Last error: ${incident.last_error ?? incident.cause}`],
     });
-    if (!res.ok) throw await Notifier.#failure(res);
   }
 
   /** @param {import('../types.js').AlertRow} alert @param {string[]} [to]  ALERT_EMAILS by default. */
   async alert(alert, to = this.target.to) {
-    const res = await this.fetch(`${this.target.url}/v1/messages`, {
-      method: 'POST',
-      // A certificate warning can come again while its alert is open: that is another mail.
-      headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', 'idempotency-key': `atc-status:${alert.id}${alert.count > 1 ? `:${alert.count}` : ''}:${Notifier.#set(to)}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(this.target.timeoutMs),
-      body: JSON.stringify({
-        channel: 'email',
-        template: 'generic',
-        to,
-        data: {
-          locale: 'en',
-          appName: this.target.appName,
-          subject: `${alert.severity === 'critical' ? 'CRITICAL' : 'ALERT'}: ${alert.title}`.slice(0, 200),
-          title: alert.title.slice(0, 200),
-          paragraphs: [alert.message.slice(0, 1_900), `Type ${alert.type}, from ${alert.source}. Acknowledge it in the console to clear it.`],
-        },
-      }),
+    // A certificate warning can come again while its alert is open: that is another mail.
+    await this.#send(to, `atc-status:${alert.id}${alert.count > 1 ? `:${alert.count}` : ''}:${Notifier.#set(to)}`, {
+      subject: `${alert.severity === 'critical' ? 'CRITICAL' : 'ALERT'}: ${alert.title}`.slice(0, 200),
+      title: alert.title.slice(0, 200),
+      paragraphs: [alert.message.slice(0, 1_900), `Type ${alert.type}, from ${alert.source}. Acknowledge it in the console to clear it.`],
     });
-    if (!res.ok) throw await Notifier.#failure(res);
   }
 
   /** @param {string} to @param {string} confirmUrl @param {string} pageTitle */
   async subscriberConfirm(to, confirmUrl, pageTitle) {
-    await this.#generic(to, null, {
+    await this.#send([to], null, {
       subject: `Confirm your subscription to ${pageTitle}`.slice(0, 200),
       title: 'Confirm your subscription',
       paragraphs: [`Someone (hopefully you) asked to get an e-mail when something on "${pageTitle}" goes down or recovers.`, 'If that was not you, ignore this message; nothing happens without the click.'],
@@ -85,7 +59,7 @@ export class Notifier {
    */
   async subscriberIncident(event, incident, monitor, to, links, pageTitle, idempotencyKey) {
     const opened = event === 'opened';
-    await this.#generic(to, idempotencyKey, {
+    await this.#send([to], idempotencyKey, {
       subject: `${opened ? 'Outage' : 'Resolved'}: ${monitor.name}`.slice(0, 200),
       title: opened ? `${monitor.name} is having problems` : `${monitor.name} is working again`,
       paragraphs: [
@@ -104,7 +78,7 @@ export class Notifier {
   async subscriberDigest(to, period, content, links, pageTitle, idempotencyKey) {
     const lines = content.incidents.slice(0, 30).map((i) => `${i.monitor}: down at ${Notifier.utc(i.openedAt)} UTC, ${i.closedAt === null ? 'still ongoing' : `back after ${Notifier.duration(i.closedAt - i.openedAt)}`}.`);
     const planned = content.maintenance.slice(0, 10).map((w) => `Planned maintenance "${w.title}": ${Notifier.utc(w.startsAt)} to ${Notifier.utc(w.endsAt)} UTC.`);
-    await this.#generic(to, idempotencyKey, {
+    await this.#send([to], idempotencyKey, {
       subject: `${period === 'daily' ? 'Daily' : 'Weekly'} status summary: ${pageTitle}`.slice(0, 200),
       title: `${period === 'daily' ? 'The last day' : 'The last week'} on ${pageTitle}`.slice(0, 200),
       paragraphs: [
@@ -127,16 +101,17 @@ export class Notifier {
     return new Date(t).toISOString().replace('T', ' ').slice(0, 16);
   }
 
-  /** @param {string} to @param {string|null} idempotencyKey @param {Record<string, unknown>} data */
-  async #generic(to, idempotencyKey, data) {
+  /** @param {string[]} to @param {string|null} idempotencyKey @param {Record<string, unknown>} data */
+  async #send(to, idempotencyKey, data) {
     const res = await this.fetch(`${this.target.url}/v1/messages`, {
       method: 'POST',
       headers: { authorization: `Bearer ${this.target.apiKey}`, 'content-type': 'application/json', ...(idempotencyKey ? { 'idempotency-key': idempotencyKey.slice(0, 255) } : {}) },
       redirect: 'error',
       signal: AbortSignal.timeout(this.target.timeoutMs),
-      body: JSON.stringify({ channel: 'email', template: 'generic', to: [to], data: { locale: 'en', appName: this.target.appName, ...data } }),
+      body: JSON.stringify({ channel: 'email', template: 'generic', to, data: { locale: 'en', appName: this.target.appName, ...data } }),
     });
     if (!res.ok) throw await Notifier.#failure(res);
+    await ResponseBody.discard(res);
   }
 
   /** Names a set of recipients in an Idempotency-Key: after a route change a repeat is another message. @param {readonly string[]} to */
@@ -144,7 +119,7 @@ export class Notifier {
 
   /** What went wrong, with the `status` and the error `code` of the answer. @param {Response} res */
   static async #failure(res) {
-    const text = await res.text().catch(() => '');
+    const text = await ResponseBody.snippet(res);
     let message = `atc-notify responded ${res.status}`;
     /** @type {string|undefined} */ let code;
     try {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { createSocket } from 'node:dgram';
 import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { test } from 'node:test';
 import { NetGuard } from '@atc-web/atc-service-core/http';
 import { Checker } from '../src/net/checker.js';
@@ -43,6 +45,32 @@ test('Checker: a lookup inside the budget leaves the rest of it to the check, wh
   } finally {
     s.close();
   }
+});
+
+test('Checker (tls): a peer that never finishes the handshake is disconnected at the deadline, however long the lookup took', async (t) => {
+  let open = 0;
+  const server = createTcpServer((socket) => {
+    open += 1;
+    socket.on('error', () => {}).on('close', () => { open -= 1; }).resume();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', () => r(undefined)));
+  t.after(() => server.close());
+  const lookup = /** @type {any} */ (() => new Promise((r) => setTimeout(() => r([{ address: '127.0.0.1', family: 4 }]), 250)));
+  const guard = new NetGuard({ allowPrivate: true, allowedHosts: ['mon.example'], lookup });
+  const url = `https://mon.example:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`;
+  const r = await new Checker({ guard }).check(row({ kind: 'tls', url, timeout_ms: 400 }));
+  assert.deepEqual([r.ok, r.error], [false, 'timed out after 400ms']);
+  await new Promise((res) => setTimeout(res, 80));
+  assert.equal(open, 0, 'no connection outlives the check');
+});
+
+test('Checker (dns): servers that never answer share the monitor timeout', async (t) => {
+  const silent = await Promise.all([0, 1, 2].map(() => new Promise((r) => { const s = createSocket('udp4'); s.bind(0, '127.0.0.1', () => r(s)); })));
+  t.after(() => { for (const s of silent) s.close(); });
+  const checker = new Checker({ guard: new NetGuard(), dnsServers: silent.map((s) => `127.0.0.1:${s.address().port}`) });
+  const r = await checker.check(row({ kind: 'dns', url: 'mon.example', dns_type: 'A', timeout_ms: 300 }));
+  assert.deepEqual([r.ok, r.error], [false, 'A lookup failed: ETIMEOUT']);
+  assert.ok(r.latencyMs < 550, `ended at the 300 ms budget, took ${r.latencyMs} ms`);
 });
 
 test('MonitorAlerts: a webhook DNS lookup that outlives ALERT_WEBHOOK_TIMEOUT_MS fails at the deadline and sends nothing', async () => {

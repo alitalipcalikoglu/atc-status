@@ -1,5 +1,6 @@
 import { NetGuard } from '@atc-web/atc-service-core/http';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { EventPublisher } from '@atc-web/atc-service-core/events';
 import { Lifecycle } from '@atc-web/atc-service-core/lifecycle';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Config } from './config.js';
@@ -16,7 +17,6 @@ import { StatusApi } from './http/status-api.js';
 import { Checker } from './net/checker.js';
 import { Notifier } from './net/notifier.js';
 import { StatusStore } from './store/status-store.js';
-import { EventPublisher } from './events/event-publisher.js';
 
 /** Composition root: wires configuration, storage, checker and HTTP, runs the check loop, owns the lifecycle. */
 export class Application {

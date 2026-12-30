@@ -1,7 +1,7 @@
 import { Resolver } from 'node:dns/promises';
 import { connect as netConnect } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
-import { CallError, HttpCaller, NetGuard } from '@atc-web/atc-service-core/http';
+import { NetGuard, OutboundCall } from '@atc-web/atc-service-core/http';
 
 /** @typedef {import('../types.js').MonitorRow} MonitorRow */
 /** @typedef {import('../types.js').CheckResult} CheckResult */
@@ -16,7 +16,8 @@ import { CallError, HttpCaller, NetGuard } from '@atc-web/atc-service-core/http'
  * - `heartbeat`: a ping arrived within interval plus grace (nothing is contacted).
  * Targets of monitors created through the API pass the SSRF guard (TARGET_* rules); monitors seeded
  * from MONITOR_SEEDS are operator configuration and may reach private addresses. The vetted address is
- * pinned for the connection; redirects are not followed; the whole check is bounded by the monitor's timeout.
+ * pinned for the connection; redirects are not followed. The monitor's timeout covers the whole check,
+ * address lookup included, and nothing stays open after it.
  */
 export class Checker {
   static USER_AGENT = 'atc-status/1.0';
@@ -26,18 +27,16 @@ export class Checker {
    * @param {object} o
    * @param {NetGuard} o.guard     For API monitors.
    * @param {NetGuard} [o.trusted] For seeded monitors.
-   * @param {(target: any, method: string, headers: Record<string, string>, body: string, timeoutMs: number, label?: string) => Promise<{ httpStatus: number, response?: string }>} [o.send]
    * @param {import('node:tls').ConnectionOptions} [o.tlsOptions]  Extra TLS options (tests pass a private CA).
    * @param {string[]} [o.dnsServers]  Resolvers for dns monitors (DNS_SERVERS); the system's when empty.
    * @param {number} [o.tlsWarnDays]  TLS_WARN_DAYS: the warning threshold of tls monitors without their own `warn_days`.
    * @param {() => number} [o.now]
    */
-  constructor({ guard, trusted = new NetGuard({ allowHttp: true, allowPrivate: true }), send = HttpCaller.send, tlsOptions = {}, dnsServers = [], tlsWarnDays = 14, now = Date.now }) {
+  constructor({ guard, trusted = new NetGuard({ allowHttp: true, allowPrivate: true }), tlsOptions = {}, dnsServers = [], tlsWarnDays = 14, now = Date.now }) {
     this.tlsWarnDays = tlsWarnDays;
     this.dnsServers = dnsServers;
     this.guard = guard;
     this.trusted = trusted;
-    this.send = send;
     this.tlsOptions = tlsOptions;
     this.now = now;
   }
@@ -50,19 +49,14 @@ export class Checker {
     if (m.kind === 'heartbeat') r = this.#heartbeat(m);
     else if (m.kind === 'dns') r = await this.#dns(m);
     else {
-      /** @type {NodeJS.Timeout|undefined} */ let timer;
+      const call = new OutboundCall({ timeoutMs: m.timeout_ms, label: '' });
+      const guard = m.origin === 'env' ? this.trusted : this.guard;
       try {
-        // The monitor's timeout covers the address lookup too: it races the same deadline, and the
-        // connection gets only what the lookup left.
-        const vetted = await (m.origin === 'env' ? this.trusted : this.guard).resolve(m.url, { signal: AbortSignal.timeout(m.timeout_ms) })
-          .catch((/** @type {{ code?: string }} */ err) => { throw err.code === 'TIMEOUT' ? new CallError(`timed out after ${m.timeout_ms}ms resolving the address`, { retryable: true, code: 'TIMEOUT' }) : err; });
-        const left = Math.max(0, Math.floor(m.timeout_ms - (performance.now() - started)));
-        const hard = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new CallError(`timed out after ${m.timeout_ms}ms`, { retryable: true, code: 'TIMEOUT' })), left); });
-        r = await Promise.race([m.kind === 'tcp' ? this.#tcp(vetted, m.timeout_ms) : m.kind === 'tls' ? this.#tls(vetted, m) : this.#http(vetted, m), hard]);
+        if (m.kind === 'tcp') r = await this.#tcp(await call.resolve(guard, m.url), call);
+        else if (m.kind === 'tls') r = await this.#tls(await call.resolve(guard, m.url), m, call);
+        else r = await this.#http(guard, m, call);
       } catch (err) {
         r = { ok: false, status: null, error: String(/** @type {Error} */ (err).message ?? err).slice(0, 300) };
-      } finally {
-        clearTimeout(timer);
       }
     }
     return { ...r, latencyMs: Math.round(performance.now() - started) };
@@ -80,6 +74,9 @@ export class Checker {
   async #dns(m) {
     const resolver = new Resolver({ timeout: m.timeout_ms, tries: 1 });
     if (this.dnsServers.length) resolver.setServers(this.dnsServers);
+    // `timeout` counts per server; the monitor's covers all of them.
+    let expired = false;
+    const deadline = setTimeout(() => { expired = true; resolver.cancel(); }, m.timeout_ms);
     const type = m.dns_type ?? 'A';
     try {
       const raw = /** @type {unknown[]} */ (await resolver.resolve(m.url, type));
@@ -88,22 +85,23 @@ export class Checker {
       if (m.expect_text && !records.some((r) => r.includes(/** @type {string} */ (m.expect_text)))) return { ok: false, status: null, error: `no ${type} record contains the expected text (got ${records.slice(0, 3).join(', ').slice(0, 200)})` };
       return { ok: true, status: null, error: null };
     } catch (err) {
-      return { ok: false, status: null, error: `${type} lookup failed: ${/** @type {NodeJS.ErrnoException} */ (err).code ?? /** @type {Error} */ (err).message}`.slice(0, 300) };
+      return { ok: false, status: null, error: `${type} lookup failed: ${expired ? 'ETIMEOUT' : /** @type {NodeJS.ErrnoException} */ (err).code ?? /** @type {Error} */ (err).message}`.slice(0, 300) };
     } finally {
+      clearTimeout(deadline);
       resolver.cancel();
     }
   }
 
-  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {MonitorRow} m */
-  async #http(vetted, m) {
+  /** @param {NetGuard} guard @param {MonitorRow} m @param {OutboundCall} call */
+  async #http(guard, m, call) {
     const expect = /** @type {number[]} */ (JSON.parse(m.expect_status));
     /** @type {number|null} */ let status = null;
     let snippet = '';
     let error = null;
     try {
-      const res = await this.send(vetted, m.method, { accept: '*/*', 'user-agent': Checker.USER_AGENT, 'content-length': '0' }, '', m.timeout_ms, 'monitor');
+      const res = await call.send(guard, m.url, { method: m.method, headers: { accept: '*/*', 'user-agent': Checker.USER_AGENT, 'content-length': '0' } });
       status = res.httpStatus;
-      snippet = res.response ?? '';
+      snippet = res.response;
     } catch (err) {
       const e = /** @type {{ httpStatus?: number|null, response?: string, message?: string }} */ (err);
       if (typeof e.httpStatus === 'number') { status = e.httpStatus; snippet = e.response ?? ''; } else error = String(e.message ?? err).slice(0, 300);
@@ -119,23 +117,23 @@ export class Checker {
     return Number(url.port) || (url.protocol === 'http:' ? 80 : 443);
   }
 
-  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {number} timeoutMs @returns {Promise<{ ok: boolean, status: null, error: string|null }>} */
-  #tcp(vetted, timeoutMs) {
+  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {OutboundCall} call @returns {Promise<{ ok: boolean, status: null, error: string|null }>} */
+  #tcp(vetted, call) {
     return new Promise((resolve) => {
       const socket = netConnect({ host: vetted.address, port: Checker.portOf(vetted.url), family: vetted.family });
-      const done = (/** @type {string|null} */ error) => { socket.destroy(); resolve({ ok: error === null, status: null, error }); };
-      socket.setTimeout(timeoutMs, () => done(`timed out after ${timeoutMs}ms`));
+      const done = (/** @type {string|null} */ error) => { clearTimeout(deadline); socket.destroy(); resolve({ ok: error === null, status: null, error }); };
+      const deadline = setTimeout(() => done(call.timeout().message), call.left);
       socket.once('connect', () => done(null));
       socket.once('error', (err) => done(`connection failed: ${err.message}`.slice(0, 300)));
     });
   }
 
-  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {MonitorRow} m @returns {Promise<Omit<CheckResult, 'latencyMs'>>} */
-  #tls(vetted, m) {
+  /** @param {import('@atc-web/atc-service-core/http').VettedTarget} vetted @param {MonitorRow} m @param {OutboundCall} call @returns {Promise<Omit<CheckResult, 'latencyMs'>>} */
+  #tls(vetted, m, call) {
     return new Promise((resolve) => {
       const socket = tlsConnect({ host: vetted.address, port: Number(vetted.url.port) || 443, servername: vetted.url.hostname.replace(/^\[|\]$/g, ''), ...this.tlsOptions });
-      const done = (/** @type {string|null} */ error, /** @type {Partial<CheckResult>} */ extra = {}) => { socket.destroy(); resolve({ ok: error === null, status: null, error, ...extra }); };
-      socket.setTimeout(m.timeout_ms, () => done(`timed out after ${m.timeout_ms}ms`));
+      const done = (/** @type {string|null} */ error, /** @type {Partial<CheckResult>} */ extra = {}) => { clearTimeout(deadline); socket.destroy(); resolve({ ok: error === null, status: null, error, ...extra }); };
+      const deadline = setTimeout(() => done(call.timeout().message), call.left);
       socket.once('secureConnect', () => {
         const cert = socket.getPeerCertificate();
         const expires = Date.parse(cert.valid_to);
