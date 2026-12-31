@@ -47,7 +47,7 @@ export class SubscriberMailer extends DeliveryQueue {
    */
   enqueueIncident(event, incident, m) {
     const payload = JSON.stringify({ event, incident: { id: incident.id, opened_at: incident.opened_at, closed_at: incident.closed_at }, monitor: { id: m.id, name: m.name } });
-    return this.store.mailEnqueueIncident(`atc-status:${incident.id}:${event}`, m.id, payload, this.now());
+    return this.store.mailEnqueueIncident(incident.id, `atc-status:${incident.id}:${event}`, m.id, payload, this.now());
   }
 
   /** @param {string} subscriber @param {'daily'|'weekly'} period @param {number} from @param {number} to */

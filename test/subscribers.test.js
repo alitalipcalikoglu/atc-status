@@ -78,7 +78,7 @@ test('migration v4: stored unsubscribe tokens are removed, queued mails survive,
   v3.raw.prepare("INSERT INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at) VALUES (?, 'incident', '{}', 'k1', 5, 5)").run('sub_000000aaaaaaaaaaaaaaaa');
   v3.close();
   const db = new Database(path, { backupDir: dir });
-  assert.equal(db.schemaVersion, 5);
+  assert.equal(db.schemaVersion, Database.MIGRATIONS.length);
   const row = /** @type {any} */ (db.raw.prepare('SELECT * FROM subscribers').get());
   assert.deepEqual([row.id, row.email, row.confirmed_at, row.monitors, row.digest, 'unsub_hash' in row], ['sub_000000aaaaaaaaaaaaaaaa', 'old@example.com', 1, '["api"]', 'daily', false]);
   assert.deepEqual(/** @type {any} */ ({ ...db.raw.prepare('SELECT subscriber, idem_key FROM subscriber_mails').get() }), { subscriber: 'sub_000000aaaaaaaaaaaaaaaa', idem_key: 'k1' }, 'the queued mail is not cascaded away');
@@ -235,4 +235,46 @@ test('HTTP: preferences page, form and JSON under /status/preferences/:token, un
   res = await app.inject({ method: 'POST', url: `/status/unsubscribe/${token}` });
   assert.match(res.body, /Unsubscribed/);
   assert.equal(store.subscriber(sub.id), undefined);
+});
+
+test('subscriber mails: "resolved" waits for an "outage" that is still being retried; other incidents do not', async () => {
+  const clock = manualClock();
+  const n = recorder();
+  const s = testService(PUBLIC, { now: clock.now, notifier: n });
+  for (const id of ['api', 'web']) s.service.put(id, { url: `https://${id}.example.com/health`, public: true }, 'x');
+  await confirmed(s, n, 'a@example.com');
+  /** @type {string[]} */ const got = [];
+  let down = true;
+  n.subscriberIncident = async (event, _i, m) => { if (down) throw Object.assign(new Error('unavailable'), { status: 503 }); got.push(`${m.id} ${event}`); };
+  const incident = (/** @type {string} */ id, /** @type {number|null} */ closed) => /** @type {any} */ ({ id: `inc_${id}`, opened_at: clock.now(), closed_at: closed });
+  const m = (/** @type {string} */ id) => /** @type {any} */ (s.store.monitor(id));
+  s.mailer.enqueueIncident('opened', incident('api', null), m('api'));
+  s.mailer.kick();
+  await s.mailer.idle();
+  down = false;
+  clock.advance(5_000);
+  s.mailer.enqueueIncident('closed', incident('api', clock.now()), m('api'));
+  s.mailer.enqueueIncident('opened', incident('web', null), m('web'));
+  s.mailer.kick();
+  await s.mailer.idle();
+  assert.deepEqual(got, ['web opened']);
+  clock.advance(60_000);
+  s.mailer.kick();
+  await s.mailer.idle();
+  assert.deepEqual(got, ['web opened', 'api opened', 'api closed']);
+});
+
+test('subscribers: an unconfirmed sign-up is kept while its latest link is fresh', async () => {
+  const clock = manualClock();
+  const n = recorder();
+  const s = testService(PUBLIC, { now: clock.now, notifier: n });
+  await s.service.subscribe('late@example.com');
+  clock.advance(119 * 60_000);
+  await s.service.subscribe('late@example.com');
+  clock.advance(2 * 60_000);
+  assert.equal(s.service.maintain().subscribers, 0);
+  s.service.confirmSubscriber(/** @type {string} */ (n.confirms.at(-1)?.split('/').pop()));
+  await s.service.subscribe('gone@example.com');
+  clock.advance(121 * 60_000);
+  assert.equal(s.service.maintain().subscribers, 1);
 });

@@ -20,10 +20,15 @@ export class AlertService {
     'ops.backup.failed': { severity: 'critical', title: 'Backup failed' },
     'ops.backup.stale': { severity: 'critical', title: 'Backups are stale' },
     'ops.queue.dead_letter': { severity: 'warning', title: 'Messages moved to the dead-letter state' },
+    'ops.queue.dead_expired': { severity: 'warning', title: 'Dead messages were deleted at the end of their retention' },
     'ops.scheduler.job_failed': { severity: 'warning', title: 'A scheduled job failed' },
+    'ops.scheduler.job_auto_disabled': { severity: 'critical', title: 'A scheduled job was switched off after repeated failures' },
     'ops.webhook.subscription_disabled': { severity: 'warning', title: 'A webhook subscription was disabled' },
     'ops.audit.denied_spike': { severity: 'warning', title: 'Many denied requests' },
     'ops.payments.outbox_dead': { severity: 'critical', title: 'Payment events could not be delivered' },
+    'ops.payments.dispute_due': { severity: 'critical', title: 'Evidence for a dispute is due soon' },
+    'ops.payments.orphan_intent': { severity: 'critical', title: 'Money was taken without a payment record' },
+    'ops.payments.webhook_silent': { severity: 'critical', title: 'No payment webhooks are arriving' },
     tls_expiring: { severity: 'warning', title: 'A TLS certificate expires soon' },
   });
 
@@ -101,9 +106,13 @@ export class AlertService {
     return /** @type {AlertRow} */ (this.store.alert(id));
   }
 
-  /** What makes two events "the same alert": a queue, a subscription, a source, whatever names the subject. @param {Record<string, any>} d */
+  /**
+   * What makes two events "the same alert": a queue, a subscription, a source, whatever names it. An event that comes from one
+   * source about many things names the thing in `subject`.
+   * @param {Record<string, any>} d
+   */
   static keyOf(d) {
-    for (const k of ['queue', 'subscription', 'source', 'job', 'id', 'name']) if (typeof d[k] === 'string' && d[k]) return d[k].slice(0, 120);
+    for (const k of ['subject', 'queue', 'subscription', 'source', 'job', 'id', 'name']) if (typeof d[k] === 'string' && d[k]) return d[k].slice(0, 120);
     return '-';
   }
 

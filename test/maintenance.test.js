@@ -49,13 +49,16 @@ test('maintenance: PATCH edits a window, ends an active one now, refuses ended o
   assert.equal(s.service.rollMaintenance(), 1);
   assert.equal(s.service.rollMaintenance(), 0, 'rolled once');
   const [second] = s.service.listMaintenance({ state: 'upcoming' }).items;
-  assert.deepEqual([second.series, second.occurrence, second.title, second.starts_at, second.ends_at - second.starts_at], [w.id, 2, 'Nightly DB', now + 2 * H + DAY, clock.now() - (now + 2 * H)], 'one day later, same length, same title and monitors');
+  assert.deepEqual([second.series, second.occurrence, second.title, second.starts_at, second.ends_at - second.starts_at], [w.id, 2, 'Nightly DB', now + 2 * H + DAY, H], 'one day later as planned, however early this one was ended; same title and monitors');
   assert.equal(s.store.maint(w.id)?.next_id, second.id);
 
-  clock.t = second.ends_at;
+  clock.t = second.starts_at + 1;
+  const longer = s.service.updateMaintenance(second.id, { startsAt: iso(second.starts_at - H), endsAt: iso(second.ends_at + 2 * H) });
+  assert.equal(longer.ends_at, second.ends_at + 2 * H);
+  clock.t = longer.ends_at;
   s.service.rollMaintenance();
   const [third] = s.service.listMaintenance({ state: 'upcoming' }).items;
-  assert.equal(third.occurrence, 3);
+  assert.deepEqual([third.occurrence, third.starts_at, third.ends_at], [3, second.starts_at + DAY, second.ends_at + DAY], 'neither does an extension of a running window carry over');
   clock.t = third.ends_at;
   assert.equal(s.service.rollMaintenance(), 0, 'count 3: the series is over');
   assert.equal(s.store.maint(third.id)?.next_id, '-');
@@ -71,7 +74,7 @@ test('maintenance list: state filters, keyset cursor, INVALID_CURSOR', () => {
   const clock = manualClock();
   const s = testService(undefined, { now: clock.now });
   const now = clock.now();
-  for (let i = 0; i < 5; i++) s.store.maintInsert({ id: `mnt_past0${i}000000000000000${i}`, title: `past${i}`, message: '', monitors: null, starts_at: now - (i + 2) * H, ends_at: now - (i + 1) * H, created_by: 'x', created_at: now });
+  for (let i = 0; i < 5; i++) s.store.maintInsert({ id: `mnt_past0${i}000000000000000${i}`, title: `past${i}`, message: '', monitors: null, starts_at: now - (i + 2) * H, ends_at: now - (i + 1) * H, plan_starts_at: now - (i + 2) * H, plan_ends_at: now - (i + 1) * H, created_by: 'x', created_at: now });
   s.service.createMaintenance({ title: 'now', startsAt: iso(now - 60_000), endsAt: iso(now + H) }, 'x');
   for (let i = 0; i < 3; i++) s.service.createMaintenance({ title: `next${i}`, startsAt: iso(now + (i + 1) * DAY), endsAt: iso(now + (i + 1) * DAY + H) }, 'x');
   const titles = (/** @type {{ items: { title: string }[] }} */ r) => r.items.map((w) => w.title);

@@ -81,7 +81,7 @@ Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_A
 
 - Double opt-in as before. Every subscriber mail links to `/status/preferences/<token>` and `/status/unsubscribe/<token>`. A subscriber picks the public services to follow (none ticked = all) and `digest`: `none` (a mail per incident), `daily` or `weekly` (one summary per period instead, at `DIGEST_HOUR_UTC`, weekly on Mondays; nothing to report = no mail).
 - Link tokens are `<subscriber id>.<HMAC>` with `SUBSCRIBER_LINK_SECRET` (or a random key kept in the database when it is not set); no token is stored. Changing the secret invalidates the links already mailed.
-- Subscriber mails go through a queue in the database, apart from the checks: an incident queues one row per subscriber who wants it, up to four are sent at once, failures are retried with backoff (1, 5, 15, 60 min; five attempts), a 4xx other than 429 is dropped. The queue survives a restart.
+- Subscriber mails go through a queue in the database, apart from the checks: an incident queues one row per subscriber who wants it, up to four are sent at once, failures are retried with backoff (1, 5, 15, 60 min; five attempts), a 4xx other than 429 is dropped. A mail waits for the earlier ones about the same incident, so "resolved" never arrives before "outage". The queue survives a restart.
 
 ## Examples
 
@@ -163,7 +163,6 @@ test/                       node:test suites
 - ICMP checks (raw sockets need extra privileges); keyword checks beyond the first KiB of a body; checks from several regions (needs a second host).
 - Subscriber channels other than e-mail (SMS, chat).
 - Recurrence beyond every day, week or month (no cron rules); occurrences are created one at a time, when the previous one ends.
-- Retries of per-monitor alert webhooks (one attempt; a failure is recorded on the incident).
 - Alert channels other than e-mail.
 
 ## Events

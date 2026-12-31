@@ -177,6 +177,8 @@ export {};
  * @property {string|null} monitors   JSON array of monitor ids; null = every monitor.
  * @property {number} starts_at
  * @property {number} ends_at
+ * @property {number} plan_starts_at      The times as planned: the next occurrence of a series follows them.
+ * @property {number} plan_ends_at
  * @property {string} created_by
  * @property {number} created_at
  * @property {string|null} [recurrence]   JSON {@link Recurrence}; null = a one-off window.

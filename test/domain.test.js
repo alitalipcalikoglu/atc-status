@@ -189,7 +189,7 @@ test('subscriber mail runs apart from the check; manual resolve resets the failu
   assert.deepEqual([u30.basis, u30.uptime], ['incidents', Math.round((1 - 7_200_000 / (30 * 86_400_000)) * 100_000) / 1_000], 'the two-hour incident; the resolved one is older than the window');
   assert.equal(t.service.uptime('api', 7).basis, 'checks');
 
-  for (let i = 0; i < 60; i++) t.store.maintInsert({ id: `mw${i}`, title: `w${i}`, message: '', monitors: null, starts_at: now - (i + 2) * 3_600_000, ends_at: now - (i + 1) * 3_600_000, created_by: 'x', created_at: now });
+  for (let i = 0; i < 60; i++) t.store.maintInsert({ id: `mw${i}`, title: `w${i}`, message: '', monitors: null, starts_at: now - (i + 2) * 3_600_000, ends_at: now - (i + 1) * 3_600_000, plan_starts_at: now - (i + 2) * 3_600_000, plan_ends_at: now - (i + 1) * 3_600_000, created_by: 'x', created_at: now });
   t.service.createMaintenance({ title: 'now', startsAt: new Date(now - 60_000).toISOString(), endsAt: new Date(now + 3_600_000).toISOString() }, 'x');
   const past = t.service.listMaintenance({ state: 'past', limit: 50 });
   const current = t.service.listMaintenance({ state: 'current' });

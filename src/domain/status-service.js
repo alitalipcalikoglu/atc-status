@@ -281,7 +281,7 @@ export class StatusService {
     const monitors = this.#windowMonitors(input.monitors);
     const now = this.now();
     const id = Ids.create('mnt', now);
-    this.store.maintInsert({ id, title: input.title, message: input.message ?? '', monitors, starts_at: starts, ends_at: ends, created_by: by, created_at: now, recurrence: input.recurrence ? JSON.stringify(input.recurrence) : null, series: id, occurrence: 1, updated_at: now });
+    this.store.maintInsert({ id, title: input.title, message: input.message ?? '', monitors, starts_at: starts, ends_at: ends, plan_starts_at: starts, plan_ends_at: ends, created_by: by, created_at: now, recurrence: input.recurrence ? JSON.stringify(input.recurrence) : null, series: id, occurrence: 1, updated_at: now });
     this.#changed();
     return /** @type {import('../types.js').MaintenanceRow} */ (this.store.maint(id));
   }
@@ -289,7 +289,9 @@ export class StatusService {
   /**
    * Change a window that has not ended. Omitted fields keep their value. An `endsAt` at or before now
    * on an active window ends it now (its history stays, unlike DELETE). A changed `recurrence` applies
-   * to the occurrences created from this window on; `null` makes this the last one.
+   * to the occurrences created from this window on; `null` makes this the last one. Times changed
+   * before the window starts move the series with it; those of an active window (ended early, extended)
+   * are this occurrence's only.
    * @param {string} id
    * @param {{ title?: string, message?: string, monitors?: string[]|null, startsAt?: string, endsAt?: string, recurrence?: import('../types.js').Recurrence|null }} input
    */
@@ -310,7 +312,7 @@ export class StatusService {
     const recurrence = input.recurrence === undefined ? (w.recurrence ? /** @type {import('../types.js').Recurrence} */ (JSON.parse(w.recurrence)) : null) : input.recurrence;
     this.#checkWindow(starts, ends, recurrence);
     const monitors = input.monitors === undefined ? w.monitors : this.#windowMonitors(input.monitors);
-    this.store.maintUpdate({ ...w, title: input.title ?? w.title, message: input.message ?? w.message, monitors, starts_at: starts, ends_at: ends, recurrence: recurrence ? JSON.stringify(recurrence) : null, updated_at: now });
+    this.store.maintUpdate({ ...w, title: input.title ?? w.title, message: input.message ?? w.message, monitors, starts_at: starts, ends_at: ends, ...(active ? {} : { plan_starts_at: starts, plan_ends_at: ends }), recurrence: recurrence ? JSON.stringify(recurrence) : null, updated_at: now });
     this.#changed();
     return /** @type {import('../types.js').MaintenanceRow} */ (this.store.maint(id));
   }
@@ -345,9 +347,9 @@ export class StatusService {
     let created = 0;
     for (const w of this.store.maintDue(now)) {
       const rec = /** @type {import('../types.js').Recurrence} */ (JSON.parse(/** @type {string} */ (w.recurrence)));
-      const next = MaintenanceCalendar.next({ starts_at: w.starts_at, ends_at: w.ends_at, occurrence: Number(w.occurrence ?? 1) }, rec, now);
+      const next = MaintenanceCalendar.next({ starts_at: w.plan_starts_at, ends_at: w.plan_ends_at, occurrence: Number(w.occurrence ?? 1) }, rec, now);
       const id = Ids.create('mnt', now);
-      const row = next ? { id, title: w.title, message: w.message, monitors: w.monitors, starts_at: next.starts, ends_at: next.ends, created_by: w.created_by, created_at: now, recurrence: w.recurrence, series: w.series ?? w.id, occurrence: next.occurrence, updated_at: now } : null;
+      const row = next ? { id, title: w.title, message: w.message, monitors: w.monitors, starts_at: next.starts, ends_at: next.ends, plan_starts_at: next.starts, plan_ends_at: next.ends, created_by: w.created_by, created_at: now, recurrence: w.recurrence, series: w.series ?? w.id, occurrence: next.occurrence, updated_at: now } : null;
       if (this.store.maintRoll(w.id, row) && row) created++;
     }
     if (created) this.#changed();

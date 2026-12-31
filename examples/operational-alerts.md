@@ -19,7 +19,9 @@ Outcomes:
 - `repeated`: an alert of the same type and key is still unacknowledged; only `count` and `lastAt` grow, however long it stays open (no second e-mail). After the acknowledgement the next one is a new alert, e-mailed unless the previous one was raised less than `ALERT_DEDUPE_MIN` minutes ago (then `notifyError` says why it was not mailed).
 - `ignored`: the event type does not start with `ops.`.
 
-Known severities: `ops.backup.failed`, `ops.backup.stale`, `ops.payments.outbox_dead` critical; `ops.queue.dead_letter`, `ops.scheduler.job_failed`, `ops.webhook.subscription_disabled`, `ops.audit.denied_spike` warning; other `ops.*` info.
+Critical: `ops.backup.failed`, `ops.backup.stale`, `ops.payments.outbox_dead`, `ops.payments.dispute_due`, `ops.payments.orphan_intent`, `ops.payments.webhook_silent`, `ops.scheduler.job_auto_disabled`. Every other `ops.*` event is a warning.
+
+The key is what the event is about: the first of `subject`, `queue`, `subscription`, `source`, `job`, `id`, `name` in its data. A service that reports about many things names the thing in `subject`, as atc-payments does with a dispute's id: two disputes are two alerts.
 
 ```bash
 curl -s -H "Authorization: Bearer $ADMIN" "$STATUS/v1/alerts?state=open"

@@ -111,3 +111,16 @@ test('alert dedupe: an unacknowledged alert absorbs repeats however long it stay
   assert.deepEqual([third.outcome, mails.length], ['alerted', 2], 'flapping right after an ack: raised, but not mailed');
   assert.match(String(t.store.alert(third.id)?.notify_error), /not e-mailed/);
 });
+
+test('alert hub: events from one source about different subjects are different alerts, the same subject again only counts', async () => {
+  /** @type {string[]} */ const mails = [];
+  const t = testService({ ALERT_HOOK_SECRET: SECRET }, { now: manualClock().now, notifier: { incident: async () => {}, alert: async (/** @type {any} */ a) => { mails.push(`${a.severity}: ${a.message}`); } } });
+  const raise = async (/** @type {string} */ subject) => {
+    const d = delivery('ops.payments.dispute_due', { source: 'atc-payments', subject, evidenceDueBy: '2027-01-05T00:00:00.000Z', dispute: { id: subject }, payment: { id: 'pay_1' } });
+    return (await t.alerts.receive(d.body, d.signature, SCOPE)).outcome;
+  };
+  assert.deepEqual([await raise('dsp_1'), await raise('dsp_2'), await raise('dsp_1')], ['alerted', 'alerted', 'repeated']);
+  await t.outbox.idle();
+  assert.equal(mails.length, 2);
+  assert.match(mails[0], /^critical: .*subject: dsp_1, evidenceDueBy: 2027-01-05/);
+});

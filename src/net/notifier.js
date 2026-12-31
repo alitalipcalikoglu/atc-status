@@ -6,6 +6,9 @@ import { ResponseBody } from '@atc-web/atc-service-core/http';
  * a repeated send never mails twice.
  */
 export class Notifier {
+  /** The most paragraphs the `generic` template takes. */
+  static MAX_PARAGRAPHS = 20;
+
   /**
    * @param {import('../types.js').NotifyTarget} target
    * @param {typeof fetch} [fetchImpl]
@@ -76,19 +79,24 @@ export class Notifier {
    * @param {{ unsubscribe: string, preferences: string }} links @param {string} pageTitle @param {string} idempotencyKey
    */
   async subscriberDigest(to, period, content, links, pageTitle, idempotencyKey) {
-    const lines = content.incidents.slice(0, 30).map((i) => `${i.monitor}: down at ${Notifier.utc(i.openedAt)} UTC, ${i.closedAt === null ? 'still ongoing' : `back after ${Notifier.duration(i.closedAt - i.openedAt)}`}.`);
-    const planned = content.maintenance.slice(0, 10).map((w) => `Planned maintenance "${w.title}": ${Notifier.utc(w.startsAt)} to ${Notifier.utc(w.endsAt)} UTC.`);
+    const planned = Notifier.#fold(content.maintenance.map((w) => `Planned maintenance "${w.title}": ${Notifier.utc(w.startsAt)} to ${Notifier.utc(w.endsAt)} UTC.`), 5, 'planned window(s)');
+    const footer = Notifier.#footer(pageTitle, links);
+    const lines = Notifier.#fold(content.incidents.map((i) => `${i.monitor}: down at ${Notifier.utc(i.openedAt)} UTC, ${i.closedAt === null ? 'still ongoing' : `back after ${Notifier.duration(i.closedAt - i.openedAt)}`}.`), Notifier.MAX_PARAGRAPHS - 1 - planned.length - footer.length, 'incident(s)');
     await this.#send([to], idempotencyKey, {
       subject: `${period === 'daily' ? 'Daily' : 'Weekly'} status summary: ${pageTitle}`.slice(0, 200),
       title: `${period === 'daily' ? 'The last day' : 'The last week'} on ${pageTitle}`.slice(0, 200),
       paragraphs: [
-        lines.length ? `${lines.length} incident(s):` : 'No incidents.',
+        lines.length ? `${content.incidents.length} incident(s):` : 'No incidents.',
         ...lines,
-        ...(content.incidents.length > lines.length ? [`And ${content.incidents.length - lines.length} more on the status page.`] : []),
         ...planned,
-        ...Notifier.#footer(pageTitle, links),
+        ...footer,
       ].map((p) => p.slice(0, 1_900)),
     });
+  }
+
+  /** At most `room` lines, the last one saying how many are left out. @param {string[]} lines @param {number} room @param {string} what */
+  static #fold(lines, room, what) {
+    return lines.length <= room ? lines : [...lines.slice(0, room - 1), `And ${lines.length - room + 1} more ${what} on the status page.`];
   }
 
   /** @param {string} pageTitle @param {{ unsubscribe: string, preferences: string }} links */

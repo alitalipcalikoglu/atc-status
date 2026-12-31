@@ -48,8 +48,8 @@ export class StatusStore {
       alertOpen: raw.prepare('SELECT COUNT(*) AS n, SUM(CASE WHEN severity = \'critical\' THEN 1 ELSE 0 END) AS critical FROM alerts WHERE acked_at IS NULL'),
       alertPrune: raw.prepare('DELETE FROM alerts WHERE acked_at IS NOT NULL AND acked_at < ?'),
       since: raw.prepare('SELECT COUNT(*) AS n FROM incidents WHERE opened_at >= ?'),
-      maintInsert: raw.prepare('INSERT INTO maintenance (id, title, message, monitors, starts_at, ends_at, created_by, created_at, recurrence, series, occurrence, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
-      maintUpdate: raw.prepare('UPDATE maintenance SET title = ?, message = ?, monitors = ?, starts_at = ?, ends_at = ?, recurrence = ?, updated_at = ? WHERE id = ?'),
+      maintInsert: raw.prepare('INSERT INTO maintenance (id, title, message, monitors, starts_at, ends_at, created_by, created_at, recurrence, series, occurrence, updated_at, plan_starts_at, plan_ends_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+      maintUpdate: raw.prepare('UPDATE maintenance SET title = ?, message = ?, monitors = ?, starts_at = ?, ends_at = ?, recurrence = ?, updated_at = ?, plan_starts_at = ?, plan_ends_at = ? WHERE id = ?'),
       maintDue: raw.prepare('SELECT * FROM maintenance WHERE recurrence IS NOT NULL AND next_id IS NULL AND ends_at <= ? ORDER BY ends_at LIMIT 100'),
       maintNext: raw.prepare('UPDATE maintenance SET next_id = ? WHERE id = ? AND next_id IS NULL'),
       maintOverlapping: raw.prepare('SELECT starts_at, ends_at, monitors FROM maintenance WHERE ends_at > ? AND starts_at < ? ORDER BY starts_at LIMIT 1000'),
@@ -66,11 +66,14 @@ export class StatusStore {
       subPrefs: raw.prepare('UPDATE subscribers SET monitors = ?, digest = ? WHERE id = ?'),
       subDigestDue: raw.prepare('SELECT * FROM subscribers WHERE digest = ? AND confirmed_at IS NOT NULL AND COALESCE(digest_at, confirmed_at) < ? ORDER BY id LIMIT ?'),
       subDigestAt: raw.prepare('UPDATE subscribers SET digest_at = ? WHERE id = ?'),
-      mailEnqueueIncident: raw.prepare(`INSERT OR IGNORE INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at)
-        SELECT id, 'incident', :payload, :key || ':' || id, :at, :at FROM subscribers
+      mailEnqueueIncident: raw.prepare(`INSERT OR IGNORE INTO subscriber_mails (subscriber, kind, subject, payload, idem_key, next_at, created_at)
+        SELECT id, 'incident', :subject, :payload, :key || ':' || id, :at, :at FROM subscribers
         WHERE confirmed_at IS NOT NULL AND digest = 'none' AND (monitors IS NULL OR EXISTS (SELECT 1 FROM json_each(subscribers.monitors) WHERE value = :monitor))`),
       mailEnqueue: raw.prepare('INSERT OR IGNORE INTO subscriber_mails (subscriber, kind, payload, idem_key, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
-      mailClaim: raw.prepare('UPDATE subscriber_mails SET next_at = ?, attempts = attempts + 1 WHERE seq = (SELECT seq FROM subscriber_mails WHERE next_at <= ? ORDER BY next_at, seq LIMIT 1) RETURNING *'),
+      // A mail waits for the earlier ones about its incident to the same subscriber: "resolved" never overtakes "outage".
+      mailClaim: raw.prepare(`UPDATE subscriber_mails SET next_at = ?, attempts = attempts + 1 WHERE seq = (
+        SELECT m.seq FROM subscriber_mails m WHERE m.next_at <= ? AND NOT EXISTS (SELECT 1 FROM subscriber_mails e WHERE e.subscriber = m.subscriber AND e.subject = m.subject AND e.seq < m.seq)
+        ORDER BY m.next_at, m.seq LIMIT 1) RETURNING *`),
       mailDone: raw.prepare('DELETE FROM subscriber_mails WHERE seq = ?'),
       mailRetry: raw.prepare('UPDATE subscriber_mails SET next_at = ? WHERE seq = ?'),
       mailPending: raw.prepare('SELECT COUNT(*) AS n FROM subscriber_mails'),
@@ -99,7 +102,7 @@ export class StatusStore {
       subDelete: raw.prepare('DELETE FROM subscribers WHERE id = ?'),
       subAll: raw.prepare('SELECT * FROM subscribers WHERE id < ? ORDER BY id DESC LIMIT ?'),
       subCount: raw.prepare('SELECT COUNT(*) AS n, SUM(CASE WHEN confirmed_at IS NOT NULL THEN 1 ELSE 0 END) AS confirmed FROM subscribers'),
-      subPrune: raw.prepare('DELETE FROM subscribers WHERE confirmed_at IS NULL AND created_at < ?'),
+      subPrune: raw.prepare('DELETE FROM subscribers WHERE confirmed_at IS NULL AND MAX(created_at, COALESCE(token_at, 0)) < ?'),
     };
   }
 
@@ -230,9 +233,9 @@ export class StatusStore {
   }
 
   /** @param {import('../types.js').MaintenanceRow} m */
-  maintInsert(m) { this.stmt.maintInsert.run(m.id, m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.created_by, m.created_at, m.recurrence ?? null, m.series ?? m.id, m.occurrence ?? 1, m.updated_at ?? m.created_at); }
+  maintInsert(m) { this.stmt.maintInsert.run(m.id, m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.created_by, m.created_at, m.recurrence ?? null, m.series ?? m.id, m.occurrence ?? 1, m.updated_at ?? m.created_at, m.plan_starts_at, m.plan_ends_at); }
   /** @param {import('../types.js').MaintenanceRow} m */
-  maintUpdate(m) { this.stmt.maintUpdate.run(m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.recurrence ?? null, m.updated_at ?? null, m.id); }
+  maintUpdate(m) { this.stmt.maintUpdate.run(m.title, m.message, m.monitors, m.starts_at, m.ends_at, m.recurrence ?? null, m.updated_at ?? null, m.plan_starts_at, m.plan_ends_at, m.id); }
   /** Recurring windows that ended and have no next occurrence yet. @param {number} now @returns {MaintenanceRow[]} */
   maintDue(now) { return /** @type {any} */ (this.stmt.maintDue.all(now)); }
   /**
@@ -305,9 +308,9 @@ export class StatusStore {
 
   /**
    * One mail per confirmed subscriber who wants immediate mails about this monitor; a repeat with the same key adds nothing.
-   * @param {string} key @param {string} monitor @param {string} payload @param {number} at @returns {number} mails queued
+   * @param {string} subject @param {string} key @param {string} monitor @param {string} payload @param {number} at @returns {number} mails queued
    */
-  mailEnqueueIncident(key, monitor, payload, at) { return Number(this.stmt.mailEnqueueIncident.run({ key, monitor, payload, at }).changes); }
+  mailEnqueueIncident(subject, key, monitor, payload, at) { return Number(this.stmt.mailEnqueueIncident.run({ subject, key, monitor, payload, at }).changes); }
   /** @param {string} subscriber @param {'incident'|'digest'} kind @param {string} payload @param {string} key @param {number} at */
   mailEnqueue(subscriber, kind, payload, key, at) { return Number(this.stmt.mailEnqueue.run(subscriber, kind, payload, key, at, at).changes) === 1; }
   /** Lease the next due mail until `leaseUntil`. @param {number} now @param {number} leaseUntil @returns {import('../types.js').SubscriberMailRow|undefined} */

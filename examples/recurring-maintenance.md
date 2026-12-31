@@ -17,7 +17,7 @@ st -X POST $STATUS/v1/maintenance -d '{
 { "maintenance": { "id": "mnt_…", "state": "planned", "recurrence": { "every": "week", "until": "2027-06-30T00:00:00.000Z" }, "series": "mnt_…", "occurrence": 1, "nextId": null, "…": "…" } }
 ```
 
-When the window ends (checked once a minute), the next occurrence is created: same length, title, note and monitors, one period later, `occurrence: 2`, the same `series`; the ended window's `nextId` points at it. `count` limits the total number of occurrences (the first included), `until` the last start. `every` is `day`, `week` or `month`; a monthly window on the 31st runs on the last day of shorter months and then stays on that day. A window may not last longer than its period (1, 7 or 28 days): `400 INVALID_ARGUMENT`.
+When the window ends (checked once a minute), the next occurrence is created: same planned length, title, note and monitors, one period later, `occurrence: 2`, the same `series`; the ended window's `nextId` points at it. `count` limits the total number of occurrences (the first included), `until` the last start. `every` is `day`, `week` or `month`; a monthly window on the 31st runs on the last day of shorter months and then stays on that day. A window may not last longer than its period (1, 7 or 28 days): `400 INVALID_ARGUMENT`.
 
 If the service was down while occurrences should have run, those are skipped; the next one that has not ended yet is created.
 
@@ -28,8 +28,9 @@ st -X PATCH $STATUS/v1/maintenance/mnt_… -d '{ "endsAt": "2027-01-03T04:00:00Z
 ```
 
 - Any of `title`, `message` (the note shown on the public page), `monitors`, `startsAt`, `endsAt`, `recurrence`; omitted fields stay. Unknown fields are `400` (`note` is spelled `message`).
-- **End it now**: on an active window, an `endsAt` at or before now ends it at once and keeps it as history (it still shows under `state=past` and uptime still leaves its time out). `DELETE` instead removes it, and its time counts toward uptime again.
+- **End it now**: on an active window, an `endsAt` at or before now ends it at once and keeps it as history (it still shows under `state=past` and uptime still leaves its time out). Ending or extending a window that is running changes that occurrence only; the next one has the planned times again. `DELETE` instead removes it, and its time counts toward uptime again.
 - An active window cannot be moved into the future; a window that has ended is history: `409 INVALID_STATE`.
+- Times changed before a window starts move the whole series from there on.
 - `recurrence` changes apply to the occurrences created from this window on; `"recurrence": null` makes it the last one. Deleting a recurring window cancels the series.
 
 ## Listing

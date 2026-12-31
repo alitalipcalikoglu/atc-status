@@ -246,5 +246,17 @@ export class Database extends CoreDatabase {
     DROP INDEX checks_monitor;
     CREATE INDEX checks_monitor ON checks (monitor, at, ok, latency_ms);
     `,
+    `
+    -- The planned times of a window, which its series repeats: ending or extending a running window
+    -- changes that occurrence only.
+    ALTER TABLE maintenance ADD COLUMN plan_starts_at INTEGER;
+    ALTER TABLE maintenance ADD COLUMN plan_ends_at INTEGER;
+    UPDATE maintenance SET plan_starts_at = starts_at, plan_ends_at = ends_at;
+
+    -- What a subscriber mail is about (the incident); mails about one incident go out in order.
+    ALTER TABLE subscriber_mails ADD COLUMN subject TEXT;
+    UPDATE subscriber_mails SET subject = json_extract(payload, '$.incident.id') WHERE kind = 'incident';
+    CREATE INDEX subscriber_mails_subject ON subscriber_mails (subscriber, subject, seq) WHERE subject IS NOT NULL;
+    `,
   ];
 }
